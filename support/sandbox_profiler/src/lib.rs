@@ -51,70 +51,36 @@ struct TraceAnalysis {
     observed_network: BTreeSet<String>,
     observed_syscalls: BTreeSet<String>,
 
-    fd_to_path_map: BTreeMap<i64, TrackedFd>,
-
-    absolute_grants: FilesystemGrants,
-    cwd_grants: FilesystemGrants,
     initial_cwd: Option<PathBuf>,
-    cwd_recorded: bool,
-    cwd_relative_path_errors: BTreeSet<String>,
+    network_fd_scopes: BTreeMap<i64, sandbox::Network>,
+
+    policy_filesystem: FilesystemGrants,
     policy_network: sandbox::Network,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum TrackedFd {
-    Filesystem {
-        absolute_path: PathBuf,
-        cwd_relative_path: Option<PathBuf>,
-    },
-    Network {
-        scope: sandbox::Network,
-    },
-}
-
-impl TrackedFd {
-    fn absolute_path(&self) -> Option<&PathBuf> {
-        match self {
-            Self::Filesystem { absolute_path, .. } => Some(absolute_path),
-            Self::Network { .. } => None,
-        }
-    }
-
-    fn network_scope(&self) -> Option<sandbox::Network> {
-        match self {
-            Self::Network { scope } => Some(*scope),
-            Self::Filesystem { .. } => None,
-        }
-    }
-}
-
-/// Filesystem grants sharing a single absolute or worker-CWD-relative anchor.
+/// Filesystem grants with absolute or worker-CWD-relative paths.
 #[derive(Debug, Default)]
 pub struct FilesystemGrants {
-    /// Read-only paths.
+    /// Read paths; after normalization, only read-only paths.
     pub policy_read_paths: BTreeSet<PathBuf>,
+    /// Read-execute paths populated by normalization.
+    pub policy_read_exec_paths: BTreeSet<PathBuf>,
     /// Read-write paths.
     pub policy_read_write_paths: BTreeSet<PathBuf>,
     /// Device-I/O paths.
     pub policy_device_paths: BTreeSet<PathBuf>,
-    file_execution: BTreeMap<PathBuf, bool>,
+    path_exec_map: BTreeMap<PathBuf, bool>,
     non_exec_paths: BTreeSet<PathBuf>,
 }
 
+#[cfg(test)]
 impl FilesystemGrants {
     fn is_empty(&self) -> bool {
         self.policy_read_paths.is_empty()
+            && self.policy_read_exec_paths.is_empty()
             && self.policy_read_write_paths.is_empty()
             && self.policy_device_paths.is_empty()
     }
-}
-
-#[derive(Default)]
-struct FilePath<'a> {
-    syscall_path_arg: &'a str,
-    path_base: Option<&'a Value>,
-    opened_file: Option<&'a Value>,
-    path_metadata: Option<&'a Value>,
 }
 
 /// Generate a sandbox profile template from the worker trace.
@@ -160,17 +126,6 @@ pub fn build_profile(trace_options: &TraceOptions) -> anyhow::Result<()> {
             &mut trace_analysis,
         )?;
     }
-    ensure!(
-        trace_analysis.cwd_relative_path_errors.is_empty(),
-        "cannot generate working-directory-relative grants:\n{}",
-        trace_analysis
-            .cwd_relative_path_errors
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
-
     // Consolidate filesystem permissions collected from all trace files
     // before generating the profile.
     normalize_filesystem_grants(&mut trace_analysis);
@@ -263,9 +218,8 @@ fn ingest_trace(
     // Each trace comes from a separate worker run with its own file descriptors
     // and working directory. Clear the previous run's state so it cannot affect
     // how this trace is interpreted, while keeping the accumulated observations.
-    trace_analysis.fd_to_path_map.clear();
+    trace_analysis.network_fd_scopes.clear();
     trace_analysis.initial_cwd = None;
-    trace_analysis.cwd_recorded = false;
 
     let file = fs_err::File::open(trace_file)
         .with_context(|| format!("failed to open trace {}", trace_file.display()))?;
@@ -280,7 +234,6 @@ fn ingest_trace(
 
         // Record the worker's initial working directory from the trace-start event.
         if event["event"] == "trace_started" {
-            trace_analysis.cwd_recorded = event.get("cwd").is_some();
             trace_analysis.initial_cwd = event["cwd"]
                 .as_str()
                 .filter(|cwd| Path::new(cwd).is_absolute() && !cwd.ends_with(" (deleted)"))
@@ -298,22 +251,29 @@ fn ingest_trace(
             })
         {
             // Extract decoded event details, raw syscall arguments, the return value, and errno.
-            let decoded_args = event.get("decoded_args").or_else(|| event.get("details"));
-            let args = parse_event_args(&event);
+            let decoded_args = event.get("decoded_args");
+            let syscall_args = parse_event_args(&event);
             let retval = event["result"].as_i64();
             let errno = event["errno"].as_i64();
 
-            track_fd_lifecycle(syscall, args, retval, trace_analysis);
+            track_fd_lifecycle(syscall, syscall_args, retval, trace_analysis);
             track_filesystem_access(
                 syscall,
-                args,
+                syscall_args,
                 retval,
                 errno,
                 decoded_args,
                 &event,
                 trace_analysis,
             );
-            track_network_access(syscall, args, retval, errno, decoded_args, trace_analysis);
+            track_network_access(
+                syscall,
+                syscall_args,
+                retval,
+                errno,
+                decoded_args,
+                trace_analysis,
+            );
             trace_analysis.observed_syscalls.insert(syscall.to_string());
         }
     }
@@ -323,431 +283,320 @@ fn ingest_trace(
 
 // Read up to six raw syscall arguments, using zero for missing or invalid values.
 fn parse_event_args(event: &Value) -> [u64; 6] {
-    let mut args = [0; 6];
+    let mut syscall_args = [0; 6];
     if let Some(values) = event["args"].as_array() {
-        for (arg, value) in args.iter_mut().zip(values) {
+        for (arg, value) in syscall_args.iter_mut().zip(values) {
             *arg = value.as_u64().unwrap_or_default();
         }
     }
-    args
+    syscall_args
 }
 
-//
-// open("/tmp/data", O_RDONLY) = 3
-// dup(3) = 7
-// close(3) = 0
-//
-// open associates descriptor 3 with /tmp/data. dup creates descriptor 7 for the
-// same file, so this function copies 3's mapping to 7. close removes only 3's
-// mapping; 7 still refers to /tmp/data, while 3 can be reused for another resource.
-//
-// Tracking duplication is needed to resolve relative paths accessed through
-// duplicated directory descriptors:
-//
-// open("/var/lib/openvmm", O_DIRECTORY) = 3
-// dup(3) = 7
-// openat(7, "state/data", O_RDONLY) = 8
-//
-// To resolve "state/data" to /var/lib/openvmm/state/data, the profiler must know
-// that descriptor 7 refers to the same directory as 3. Copying the mapping keeps
-// this association even if 3 is subsequently closed. The path resolver uses this
-// mapping as a fallback when the trace does not contain an explicit directory base.
+// Preserve socket scopes across descriptor duplication and remove them on close.
+// Example: connect(3, loopback), dup(3) = 7, close(3), sendto(7, no address).
+// Descriptor 7 retains the loopback scope even after descriptor 3 is closed.
 fn track_fd_lifecycle(
     syscall: &str,
-    args: [u64; 6],
+    syscall_args: [u64; 6],
     retval: Option<i64>,
     trace_analysis: &mut TraceAnalysis,
 ) {
     match syscall {
-        // dup(oldfd) -> newfd: args[0] is oldfd.
+        // dup(oldfd) -> newfd: syscall_args[0] is oldfd.
         // On success, retval holds the newly allocated descriptor, newfd.
-        "dup" => map_fd_to_path(args[0], retval, trace_analysis),
+        "dup" => copy_network_fd_scope(syscall_args[0], retval, trace_analysis),
 
-        // dup2(oldfd, newfd) -> newfd: args[0] is oldfd; args[1] is newfd.
-        // On success, retval holds newfd, the requested descriptor in args[1].
-        "dup2" => map_fd_to_path(args[0], retval, trace_analysis),
+        // dup2(oldfd, newfd) -> newfd: syscall_args[0] is oldfd; syscall_args[1] is newfd.
+        // On success, retval holds newfd, the requested descriptor in syscall_args[1].
+        "dup2" => copy_network_fd_scope(syscall_args[0], retval, trace_analysis),
 
-        // dup3(oldfd, newfd, flags) -> newfd: args[0..=2] hold the three arguments.
-        // On success, retval holds newfd, the requested descriptor in args[1].
-        "dup3" => map_fd_to_path(args[0], retval, trace_analysis),
+        // dup3(oldfd, newfd, flags) -> newfd: syscall_args[0..=2] hold the three arguments.
+        // On success, retval holds newfd, the requested descriptor in syscall_args[1].
+        "dup3" => copy_network_fd_scope(syscall_args[0], retval, trace_analysis),
 
-        // fcntl(fd, cmd, minfd) -> newfd: args[0..=2] hold the three arguments.
+        // fcntl(fd, cmd, minfd) -> newfd: syscall_args[0..=2] hold the three arguments.
         // Handle only F_DUPFD (0) and F_DUPFD_CLOEXEC (1030).
         // On success, retval holds newfd, the allocated descriptor >= minfd.
-        "fcntl" if matches!(args[1], 0 | 1030) => {
-            map_fd_to_path(args[0], retval, trace_analysis);
+        "fcntl" if matches!(syscall_args[1], 0 | 1030) => {
+            copy_network_fd_scope(syscall_args[0], retval, trace_analysis);
         }
 
-        // close(fd) -> 0 on success: args[0] is fd; retval holds 0 on success.
-        // Check retval here and remove args[0]; retval is a status, not a descriptor.
+        // close(fd) -> 0 on success: syscall_args[0] is fd; retval holds 0 on success.
+        // Check retval here and remove syscall_args[0]; retval is a status, not a descriptor.
         "close" if retval == Some(0) => {
-            let fd = args[0] as i64;
-            trace_analysis.fd_to_path_map.remove(&fd);
+            let fd = syscall_args[0] as i64;
+            trace_analysis.network_fd_scopes.remove(&fd);
         }
 
         _ => {}
     }
 }
 
-// Copy old_fd's tracked file paths and network scope to new_fd.
-fn map_fd_to_path(old_fd: u64, new_fd: Option<i64>, trace_analysis: &mut TraceAnalysis) {
+// Copy the source socket's scope; duplicating an untracked FD replaces any socket entry.
+fn copy_network_fd_scope(old_fd: u64, new_fd: Option<i64>, trace_analysis: &mut TraceAnalysis) {
     let Some(new_fd) = new_fd.filter(|fd| *fd >= 0) else {
         return;
     };
     let old_fd = old_fd as i64;
-    if let Some(resource) = trace_analysis.fd_to_path_map.get(&old_fd).cloned() {
-        trace_analysis.fd_to_path_map.insert(new_fd, resource);
+    if let Some(scope) = trace_analysis.network_fd_scopes.get(&old_fd).copied() {
+        trace_analysis.network_fd_scopes.insert(new_fd, scope);
     } else {
-        trace_analysis.fd_to_path_map.remove(&new_fd);
+        trace_analysis.network_fd_scopes.remove(&new_fd);
     }
 }
 
 // Extract syscall paths and metadata to record filesystem accesses and infer grants.
 fn track_filesystem_access(
     syscall: &str,
-    args: [u64; 6],
+    syscall_args: [u64; 6],
     retval: Option<i64>,
     errno: Option<i64>,
     decoded_args: Option<&Value>,
     event: &Value,
     trace_analysis: &mut TraceAnalysis,
 ) {
-    let opened_file = matches!(syscall, "open" | "openat")
-        .then(|| event.get("opened_file"))
-        .flatten();
-    let path_metadata = event.get("path_metadata");
+    let dirfd = if syscall == "open" {
+        AT_FDCWD
+    } else {
+        syscall_args[0]
+    };
+    let path_metadata = retval
+        .filter(|retval| *retval >= 0)
+        .and(event.get("path_metadata"));
+    let is_write = is_path_writable(syscall, syscall_args);
+    let access = if is_write { "RW" } else { "RO" };
+    let file_type = path_metadata.and_then(|path_metadata| path_metadata["type"].as_str());
+    let is_exec = path_metadata.and_then(|path_metadata| path_metadata["is_exec"].as_bool());
+    let syscalls_status = map_status_to_linux_syscall_status(retval, errno);
 
-    // Track decoded_args["path"], falling back to opened_file["path"] for open/openat.
-    // For renameat2, path is oldpath (args[1]); olddirfd is args[0].
-    if let Some(path) = decoded_args
-        .and_then(|decoded_args| decoded_args.get("path"))
-        .and_then(Value::as_str)
-        .or_else(|| opened_file.and_then(|file| file["path"].as_str()))
-    {
-        let path_base = decoded_args.and_then(|decoded_args| decoded_args.get("path_base"));
+    // Requested path comes from the decoded syscall arguments: path_base + path.
+    let requested_path = resolve_requested_path(decoded_args);
+
+    // Accessed path comes from the tracer's live object inspection in path_metadata["path"].
+    // The two paths may differ when the requested path is a symlink.
+    let accessed_path = resolve_accessed_path(path_metadata);
+
+    // Neither path resolved: log a diagnostic description and skip grants for this event.
+    if requested_path.is_none() && accessed_path.is_none() {
+        if let Some(path) = describe_unresolved_path(decoded_args, syscall, dirfd) {
+            trace_analysis
+                .observed_filesystem_paths
+                .insert(format!("{path}, {access}, {syscalls_status}"));
+        }
+        return;
+    }
+
+    // Process requested path.
+    if let Some(requested_path) = requested_path.as_ref() {
+        let is_device = is_device(requested_path, file_type);
         track_filesystem_path(
-            syscall,
-            args,
-            FilePath {
-                syscall_path_arg: path,
-                path_base,
-                opened_file,
-                path_metadata,
-            },
-            retval,
-            errno,
+            requested_path,
+            access,
+            &syscalls_status,
+            is_write,
+            is_device,
+            file_type,
+            is_exec,
             trace_analysis,
         );
     }
 
-    // Track decoded_args["path2"]: renameat2's newpath (args[3]).
-    // Its directory descriptor is newdirfd (args[2]).
-    if let Some(path) = decoded_args
-        .and_then(|decoded_args| decoded_args.get("path2"))
-        .and_then(Value::as_str)
+    // Process accessed path if it differs from the requested path.
+    if let Some(accessed_path) = accessed_path.as_ref()
+        && requested_path.as_ref() != Some(accessed_path)
     {
-        let mut path_args = args;
-        // Put newdirfd in path_args[0] to resolve newpath relative to it.
-        path_args[0] = args[2];
+        let is_device = is_device(accessed_path, file_type);
         track_filesystem_path(
-            syscall,
-            path_args,
-            FilePath {
-                syscall_path_arg: path,
-                path_base: decoded_args.and_then(|decoded_args| decoded_args.get("path2_base")),
-                opened_file: None,
-                path_metadata: event.get("path2_metadata"),
-            },
-            retval,
-            errno,
+            accessed_path,
+            access,
+            &syscalls_status,
+            is_write,
+            is_device,
+            file_type,
+            is_exec,
             trace_analysis,
         );
     }
 }
 
-// Determine the absolute path accessed by the worker.
-// For example, syscall_path_arg "logs/output.txt" and path_base "/work"
-// resolve to "/work/logs/output.txt".
-// Record the file access and access mode (read/write/exec), and whether
-// the file is a regular file or a device.
+// Construct the absolute requested path from decoded syscall arguments: path_base + path.
+// Relative and empty paths require the recorded path_base.
+// Preserve ".." because removing it can change which file a symlink lookup reaches.
+// Example: if /work/link points to /shared/data, /work/link/../config resolves
+// to /shared/config: follow link to /shared/data, then ".." goes to /shared.
+// Removing "link/.." from the pathname instead produces /work/config, a different file.
+fn resolve_requested_path(decoded_args: Option<&Value>) -> Option<PathBuf> {
+    let decoded_args = decoded_args?;
+    let syscall_path_arg = decoded_args.get("path")?.as_str()?;
+    let syscall_path = Path::new(syscall_path_arg);
+    if syscall_path.is_absolute() {
+        return (!syscall_path_arg.ends_with(" (deleted)")).then(|| normalize_path(syscall_path));
+    }
+
+    let path_base = Path::new(decoded_args.get("path_base")?.as_str()?);
+    (path_base.is_absolute() && !path_base.to_string_lossy().ends_with(" (deleted)"))
+        .then(|| normalize_path(&path_base.join(syscall_path)))
+}
+
+// Obtain the absolute accessed path from path_metadata["path"], recorded by the
+// tracer's live inspection of the accessed object. Reject relative or deleted paths.
+fn resolve_accessed_path(path_metadata: Option<&Value>) -> Option<PathBuf> {
+    let path = path_metadata?.get("path")?.as_str()?;
+    (Path::new(path).is_absolute() && !path.ends_with(" (deleted)"))
+        .then(|| normalize_path(Path::new(path)))
+}
+
+// Given an absolute path, convert the path to be relative to the
+// initial working directory when possible, and then record permissions.
 fn track_filesystem_path(
-    syscall: &str,
-    args: [u64; 6],
-    file_path: FilePath<'_>,
-    retval: Option<i64>,
-    errno: Option<i64>,
+    path: &Path,
+    access: &str,
+    syscalls_status: &str,
+    is_write: bool,
+    is_device: bool,
+    file_type: Option<&str>,
+    is_exec: Option<bool>,
     trace_analysis: &mut TraceAnalysis,
 ) {
-    let syscall_path_arg = file_path.syscall_path_arg;
-    let dirfd = if syscall == "open" { AT_FDCWD } else { args[0] };
-    let is_write = is_path_written(syscall, args);
-    let access = if is_write { "RW" } else { "RO" };
-    let syscalls_status = map_status_to_linux_syscall_status(retval, errno);
-
-    let path = if syscall_path_arg.is_empty() {
-        // Empty pathname: record the existing descriptor's file name when available.
-        // For example, newfstatat(5, "", &statbuf, AT_EMPTY_PATH) deliberately passes
-        // an empty pathname to read metadata for the file already opened as fd 5.
-        // If fd 5 refers to "/work/data.txt", path_base contains that name when captured.
-        let path = file_path
-            .path_base
-            .and_then(Value::as_str)
-            .filter(|path_base| !path_base.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!("<NO_PATH_BASE; {syscall}; dirfd: {}>", format_dirfd(dirfd))
-            });
-        trace_analysis
-            .observed_filesystem_paths
-            .insert(format!("{path}, {access}, {syscalls_status}"));
-        return;
-    } else if let Some(path) =
-        resolve_absolute_path(syscall_path_arg, dirfd, file_path.path_base, trace_analysis)
-            .or_else(|| opened_file_absolute_path(file_path.opened_file))
-    {
-        // Prefer the absolute path constructed from the syscall
-        // arguments, preserving the name the worker attempted to access even if
-        // the syscall failed. For example, keep "/work/config" when that name is
-        // a symlink to "/shared/config". Only if construction fails, use the path
-        // captured from the descriptor returned by a successful open/openat.
-        path
-    } else {
-        // Neither the syscall arguments nor the opened-file metadata
-        // provided an absolute path.
-        trace_analysis
-            .observed_filesystem_paths
-            .insert(format!("{syscall_path_arg}, {access}, {syscalls_status}"));
-        return;
-    };
-
     trace_analysis
         .observed_filesystem_paths
         .insert(format!("{}, {access}, {syscalls_status}", path.display()));
 
-    if matches!(syscall, "open" | "openat")
-        && let Some(fd) = retval.filter(|retval| *retval >= 0)
-    {
-        // Record the path against the fd, so a later relative *at
-        // call using this fd can be resolved to an absolute path.
-        trace_analysis.fd_to_path_map.insert(
-            fd,
-            TrackedFd::Filesystem {
-                absolute_path: opened_file_absolute_path(file_path.opened_file)
-                    .unwrap_or_else(|| path.clone()),
-                cwd_relative_path: None,
-            },
-        );
-    }
+    // For a path beneath the recorded initial working directory, remove that
+    // directory prefix. Keep other paths absolute.
+    let grant_path = make_path_cwd_relative(path, trace_analysis.initial_cwd.as_deref());
+    if is_grantable_path(path) {
+        let grants = &mut trace_analysis.policy_filesystem;
 
-    // The sandbox creates its own /proc and /tmp mounts. Granting the host
-    // versions would give the worker different access from what it requested.
-    // A root-wide grant would expose the entire host filesystem.
-    if path == Path::new("/") || path.starts_with("/proc") || path.starts_with("/tmp") {
-        return;
-    }
+        if is_device {
+            grants.policy_device_paths.insert(grant_path.clone());
+        } else {
+            if file_type == Some("regular_file")
+                && let Some(is_exec) = is_exec
+            {
+                // Keep execution if any successful snapshot observed execute bits.
+                *grants.path_exec_map.entry(grant_path.clone()).or_default() |= is_exec;
+            }
 
-    // Use metadata from a successful access to identify the file type and execute
-    // permission bits, preferring opened-file metadata over path_metadata.
-    let path_metadata = retval.filter(|retval| *retval >= 0).and_then(|_| {
-        file_path
-            .opened_file
-            .filter(|file| file.is_object())
-            .or(file_path.path_metadata)
-    });
-    let file_type = path_metadata.and_then(|file| file["file_type"].as_str());
-    let is_device = match file_type {
+            if is_write {
+                grants.policy_read_write_paths.insert(grant_path.clone());
+            } else {
+                grants.policy_read_paths.insert(grant_path.clone());
+            }
+        }
+    }
+}
+
+fn is_grantable_path(path: &Path) -> bool {
+    path != Path::new("/") && !path.starts_with("/proc") && !path.starts_with("/tmp")
+}
+
+fn is_device(path: &Path, file_type: Option<&str>) -> bool {
+    match file_type {
         Some("character_device" | "block_device") => true,
         Some("regular_file" | "directory" | "symlink" | "fifo" | "socket") => false,
         _ => path.starts_with("/dev") && path != Path::new("/dev"),
-    };
+    }
+}
 
-    // Express the path relative to the startup working directory when appropriate;
-    // for example, "config/settings.json" under startup directory "/work" stays
-    // relative instead of using "/work/config/settings.json". Otherwise keep it absolute.
-    let (path, is_cwd_relative) = match make_path_cwd_relative(
-        syscall_path_arg,
-        dirfd,
-        file_path.path_base,
-        &path,
-        trace_analysis,
-    ) {
-        Ok(path) => path,
-        Err(reason) => {
-            trace_analysis.cwd_relative_path_errors.insert(reason);
-            return;
+// Strip the initial working directory from an absolute path when it is a prefix.
+// With initial directory "/work", "/work/link/../config" becomes "link/../config",
+// "/work" becomes ".", and "/etc/config" stays absolute. Preserve "..".
+fn make_path_cwd_relative(absolute_path: &Path, initial_cwd: Option<&Path>) -> PathBuf {
+    if let Some(initial_cwd) = initial_cwd
+        && let Ok(relative) = absolute_path.strip_prefix(initial_cwd)
+    {
+        if relative.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            relative.to_path_buf()
         }
-    };
-
-    if matches!(syscall, "open" | "openat")
-        && is_cwd_relative
-        && let Some(fd) = retval.filter(|fd| *fd >= 0)
-        && let Some(TrackedFd::Filesystem {
-            cwd_relative_path, ..
-        }) = trace_analysis.fd_to_path_map.get_mut(&fd)
-    {
-        *cwd_relative_path = Some(path.clone());
-    }
-    let grants = if is_cwd_relative {
-        &mut trace_analysis.cwd_grants
     } else {
-        &mut trace_analysis.absolute_grants
-    };
-
-    if is_device {
-        grants.policy_device_paths.insert(path);
-        return;
-    }
-    if file_type == Some("regular_file")
-        && let Some(mode) = path_metadata.and_then(|file| file["mode"].as_u64())
-    {
-        // Keep execution if any successful snapshot observed execute bits.
-        *grants.file_execution.entry(path.clone()).or_default() |= mode & 0o111 != 0;
-    }
-
-    if is_write {
-        grants.policy_read_write_paths.insert(path);
-    } else {
-        grants.policy_read_paths.insert(path);
-    }
-
-    fn opened_file_absolute_path(opened_file: Option<&Value>) -> Option<PathBuf> {
-        let path = opened_file?.get("path")?.as_str()?;
-        (Path::new(path).is_absolute() && !path.ends_with(" (deleted)"))
-            .then(|| normalize_path(Path::new(path)))
+        absolute_path.to_path_buf()
     }
 }
 
-// Express a relative syscall pathname relative to the worker's startup working
-// directory when its recorded base or tracked descriptor establishes that relationship.
-// For example, "settings.json" under "/work/config" with startup directory "/work"
-// returns ("config/settings.json", true). Absolute syscall paths stay
-// absolute and return false. Preserve `..`; return an error if the required
-// relationship to the startup directory cannot be established.
-fn make_path_cwd_relative(
-    syscall_path_arg: &str,
+// Build a diagnostic description when neither requested nor accessed path resolves.
+// Use decoded_args["path"], or for an empty path, "path_base" or a missing-base message.
+fn describe_unresolved_path(
+    decoded_args: Option<&Value>,
+    syscall: &str,
     dirfd: u64,
-    path_base: Option<&Value>,
-    absolute_path: &Path,
-    trace_analysis: &mut TraceAnalysis,
-) -> Result<(PathBuf, bool), String> {
-    // Keep an explicitly absolute syscall pathname, such as "/etc/hosts", absolute.
-    if Path::new(syscall_path_arg).is_absolute() {
-        return Ok((absolute_path.to_path_buf(), false));
+) -> Option<String> {
+    let decoded_args = decoded_args?;
+    let path = decoded_args.get("path")?.as_str()?;
+    if !path.is_empty() {
+        return Some(path.to_string());
     }
-
-    // Find the directory syscall_path_arg is relative to. Prefer a captured absolute,
-    // non-deleted path_base. Use the tracked descriptor only when path_base is absent.
-    let tracked_fd = trace_analysis.fd_to_path_map.get(&(dirfd as i64));
-    let base = path_base
-        .and_then(Value::as_str)
-        .map(PathBuf::from)
-        .filter(|base| base.is_absolute() && !base.to_string_lossy().ends_with(" (deleted)"))
-        .or_else(|| {
-            path_base
-                .is_none()
-                .then(|| tracked_fd.and_then(TrackedFd::absolute_path).cloned())
-                .flatten()
-        });
-
-    // If startup-directory information was not recorded, use the first available
-    // base from an AT_FDCWD access as the initial working directory.
-    let is_cwd = dirfd as u32 == AT_FDCWD as u32;
-    if is_cwd && !trace_analysis.cwd_recorded && trace_analysis.initial_cwd.is_none() {
-        trace_analysis.initial_cwd = base.clone();
-    }
-
-    // For a directory-FD lookup, reuse its saved startup-directory-relative path.
-    // Without one, keep the access absolute.
-    if !is_cwd {
-        let Some(TrackedFd::Filesystem {
-            absolute_path: tracked_absolute,
-            cwd_relative_path: Some(relative),
-        }) = tracked_fd
-        else {
-            return Ok((absolute_path.to_path_buf(), false));
-        };
-
-        // Confirm the captured base still matches the tracked directory before
-        // combining, e.g. saved "config" plus "settings.json". Drop "." but keep "..".
-        if base.as_ref() == Some(tracked_absolute) {
-            let relative = relative
-                .join(syscall_path_arg)
-                .components()
-                .filter(|component| *component != Component::CurDir)
-                .collect();
-            return Ok((relative, true));
-        }
-    }
-
-    // Otherwise, derive the relative directory from the startup directory:
-    // base "/work/config", initial "/work", and syscall_path_arg "settings.json" yield
-    // "config/settings.json". Drop "." but preserve symlink-sensitive "..".
-    if let (Some(base), Some(initial)) = (&base, &trace_analysis.initial_cwd)
-        && let Ok(suffix) = base.strip_prefix(initial)
-    {
-        let relative = suffix
-            .join(syscall_path_arg)
-            .components()
-            .filter(|component| *component != Component::CurDir)
-            .collect();
-        return Ok((relative, true));
-    }
-
-    // Report why this relative access could not be tied to the startup directory.
-    Err(format!(
-        "cannot express syscall pathname {syscall_path_arg:?} relative to the startup working directory (pathname base: {base:?}, startup working directory: {:?})",
-        trace_analysis.initial_cwd
-    ))
+    Some(
+        decoded_args["path_base"]
+            .as_str()
+            .filter(|path_base| !path_base.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!("<NO_PATH_BASE; {syscall}; dirfd: {}>", format_dirfd(dirfd))
+            }),
+    )
 }
 
-// Resolve a pathname to a normalized absolute path.
-// Return None when the path cannot be resolved.
-fn resolve_absolute_path(
-    syscall_path_arg: &str,
-    dirfd: u64,
-    path_base: Option<&Value>,
-    trace_analysis: &TraceAnalysis,
-) -> Option<PathBuf> {
-    let path = Path::new(syscall_path_arg);
-    if path.is_absolute() {
-        // Normalize an already absolute path.
-        return Some(normalize_path(path));
-    }
-
-    if let Some(base) = path_base {
-        // Resolve a relative path against the path_base.
-        let base = Path::new(base.as_str()?);
-        return (base.is_absolute() && !syscall_path_arg.is_empty())
-            .then(|| normalize_path(&base.join(path)));
-    }
-
-    if dirfd as u32 == AT_FDCWD as u32 {
-        // A current-directory-relative path cannot be resolved without its base.
-        return None;
-    }
-
-    // Resolve the relative path against the directory descriptor's tracked path.
-    trace_analysis
-        .fd_to_path_map
-        .get(&(dirfd as i64))
-        .and_then(TrackedFd::absolute_path)
-        .map(|base| normalize_path(&base.join(path)))
-}
-
-// Eliminate redundant filesystem grants.
+// Apply multiple strategies to remove redundant filesystem grants.
 fn normalize_filesystem_grants(trace_analysis: &mut TraceAnalysis) {
-    let grants = &mut trace_analysis.absolute_grants;
+    // Remove grants whose access is already provided by other grants.
+    // Keep separate grants when a child needs different permissions from its parent.
+    minimize_filesystem_grants(&mut trace_analysis.policy_filesystem);
+    // Remove RX grants covered by blanket CWD RX.
+    remove_grants_covered_by_blanket_cwd_rx(&mut trace_analysis.policy_filesystem);
+}
 
+// Remove redundant CWD-relative RX grants; leaving other grant types unchanged.
+// Example: CWD = "/work"; which is RX by default.
+// CWD-relative grants before -> after:
+// - RX "."           -> removed: blanket RX covers /work.
+// - RX "tool"        -> removed: blanket RX covers /work/tool.
+// - RO "data"        -> retained: restrict execution under /work/data.
+// - RX "data/tool"   -> retained: allow execution despite RO /work/data.
+// - RX "link/../tool" -> retained: symlink traversal may resolve outside CWD.
+fn remove_grants_covered_by_blanket_cwd_rx(grants: &mut FilesystemGrants) {
+    let read_only_paths: Vec<_> = grants
+        .policy_read_paths
+        .iter()
+        .filter(|path| !path.is_absolute())
+        .cloned()
+        .collect();
+    grants.policy_read_exec_paths.retain(|path| {
+        path.is_absolute()
+            || path
+                .components()
+                .any(|component| component == Component::ParentDir)
+            || read_only_paths
+                .iter()
+                .any(|parent| parent == Path::new(".") || path.starts_with(parent))
+    });
+}
+
+// Remove grants whose access is already provided by another grant.
+// Keep separate grants for RX children located under RO parents.
+// Examples:
+// - Read /data + Read /data/config -> Read /data.
+// - ReadWrite /data + Read /data/config -> ReadWrite /data.
+// - Device /dev/kvm + ReadWrite /dev/kvm -> Device /dev/kvm.
+// - Read /data + ReadExec /data/tool -> keep both permission groups.
+fn minimize_filesystem_grants(grants: &mut FilesystemGrants) {
+    grants
+        .policy_read_paths
+        .append(&mut grants.policy_read_exec_paths);
     // Collect files observed without execute permission.
-    let non_executable_paths = grants
-        .file_execution
+    let non_exec_paths = grants
+        .path_exec_map
         .iter()
         .filter(|(_, executable)| !**executable)
         .map(|(path, _)| path);
 
-    // Prevent read grants from adding execution access to writable paths,
-    // devices, or files observed without execute permission.
-    // Example: RO /data containing RW /data/output makes /data non-executable.
+    // A read grant defaults to RX when execution metadata is unknown.
+    // Mark it as RO if an RW grant, device grant, or file observed without
+    // execute permission is at or below its path.
+    // Example: RX /data + RW /data/output -> RO /data + RW /data/output.
+    // This prevents /data's default X from also applying to /data/output.
     grants.non_exec_paths.extend(
         grants
             .policy_read_paths
@@ -757,7 +606,7 @@ fn normalize_filesystem_grants(trace_analysis: &mut TraceAnalysis) {
                     .policy_read_write_paths
                     .iter()
                     .chain(&grants.policy_device_paths)
-                    .chain(non_executable_paths.clone())
+                    .chain(non_exec_paths.clone())
                     .any(|restricted| restricted.starts_with(path))
             })
             .cloned(),
@@ -773,77 +622,68 @@ fn normalize_filesystem_grants(trace_analysis: &mut TraceAnalysis) {
     // Example: RW /data + RO /data/config -> RW /data.
     // Keep RO /data + RW /data/output so the writable exception remains.
     grants.policy_read_paths.retain(|path| {
-        !is_covered(path, &grants.policy_read_write_paths)
+        !is_path_covered_by_grants(path, &grants.policy_read_write_paths)
             && !grants.policy_device_paths.contains(path)
     });
 
     // Separate read grants by execution permission so collapsing paths within
     // each group preserves executable exceptions under non-executable parents.
-    let (executable, read_only): (BTreeSet<_>, BTreeSet<_>) = grants
+    let (read_exec_paths, read_paths): (BTreeSet<_>, BTreeSet<_>) = grants
         .policy_read_paths
         .iter()
         .cloned()
-        .partition(|path| read_is_executable(grants, path));
+        .partition(|path| is_path_executable(grants, path));
 
     // Within each permission group, remove descendants covered by an ancestor.
     // Example: RO /data + RO /data/config -> RO /data.
-    grants.policy_read_paths = collapse_paths(&read_only);
-    grants.policy_read_paths.extend(collapse_paths(&executable));
+    grants.policy_read_paths = collapse_paths(&read_paths);
+    grants.policy_read_exec_paths = collapse_paths(&read_exec_paths);
     grants.policy_read_write_paths = collapse_paths(&grants.policy_read_write_paths);
-
-    if !trace_analysis.cwd_grants.is_empty() {
-        // Replace ordinary CWD-relative grants with one read-only grant for ".",
-        // preserving device grants and clearing the other CWD-relative state.
-        // Example: RO config + RW output + device dev/kvm -> RO "." + device dev/kvm.
-        let device_paths = std::mem::take(&mut trace_analysis.cwd_grants.policy_device_paths);
-        trace_analysis.cwd_grants = FilesystemGrants {
-            policy_read_paths: BTreeSet::from([PathBuf::from(".")]),
-            policy_device_paths: device_paths,
-            ..Default::default()
-        };
-    }
 }
 
-// Normalize path components lexically by dropping "." and removing the preceding
-// component for "..", without consulting the filesystem or following symlinks.
-// For example, /var/./lib/openvmm/../data becomes /var/lib/data.
+// Drop "." components while preserving symlink-sensitive ".." components.
+// For example, /var/./lib/openvmm/../data becomes /var/lib/openvmm/../data.
 fn normalize_path(path: &Path) -> PathBuf {
-    let mut path_normalized = PathBuf::new();
-    for path_component in path.components() {
-        match path_component {
-            Component::Prefix(prefix) => path_normalized.push(prefix.as_os_str()),
-            Component::RootDir => path_normalized.push(path_component.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                path_normalized.pop();
-            }
-            Component::Normal(name) => path_normalized.push(name),
-        }
-    }
-    path_normalized
+    path.components()
+        .filter(|component| *component != Component::CurDir)
+        .collect()
 }
 
 // Identify write access from open/openat's access mode and creation flags, or from
 // directory creation, removal, and rename operations.
-fn is_path_written(syscall: &str, args: [u64; 6]) -> bool {
+fn is_path_writable(syscall: &str, syscall_args: [u64; 6]) -> bool {
     match syscall {
         "open" | "openat" => {
-            let flags = args[if syscall == "open" { 1 } else { 2 }];
+            let flags = syscall_args[if syscall == "open" { 1 } else { 2 }];
             matches!(flags & O_ACCMODE, O_WRONLY | O_RDWR)
                 || flags & (O_CREAT | O_TRUNC | O_APPEND) != 0
                 || flags & O_TMPFILE == O_TMPFILE
         }
 
-        "mkdirat" | "unlinkat" | "renameat2" => true,
+        "mkdirat" | "unlinkat" => true,
 
         _ => false,
     }
 }
 
+// Determine whether a read grant permits execution using captured file modes
+// and non-executable path restrictions.
+fn is_path_executable(grants: &FilesystemGrants, path: &Path) -> bool {
+    if path.starts_with("/sys") || grants.non_exec_paths.contains(path) {
+        return false;
+    }
+    grants.path_exec_map.get(path).copied().unwrap_or_else(|| {
+        !grants
+            .non_exec_paths
+            .iter()
+            .any(|parent| path.starts_with(parent))
+    })
+}
+
 // Track socket activity and endpoints to infer the required network access.
 fn track_network_access(
     syscall: &str,
-    args: [u64; 6],
+    syscall_args: [u64; 6],
     retval: Option<i64>,
     errno: Option<i64>,
     decoded_args: Option<&Value>,
@@ -853,7 +693,7 @@ fn track_network_access(
     // connect determine whether the worker needs loopback or broader access.
     match syscall {
         "socket" => {
-            let domain = args[0];
+            let domain = syscall_args[0];
             if let Some(fd) = retval.filter(|retval| *retval >= 0)
                 && domain != AF_UNIX
             {
@@ -861,12 +701,9 @@ fn track_network_access(
                     .observed_network
                     .insert(format!("{} (address family)", address_family_name(domain)));
                 if matches!(domain, AF_INET | AF_INET6) {
-                    trace_analysis.fd_to_path_map.insert(
-                        fd,
-                        TrackedFd::Network {
-                            scope: sandbox::Network::None,
-                        },
-                    );
+                    trace_analysis
+                        .network_fd_scopes
+                        .insert(fd, sandbox::Network::None);
                 }
             }
         }
@@ -874,9 +711,9 @@ fn track_network_access(
         "accept4" => {
             if let (Some(listener_scope), Some(accepted_fd)) = (
                 trace_analysis
-                    .fd_to_path_map
-                    .get(&(args[0] as i64))
-                    .and_then(TrackedFd::network_scope),
+                    .network_fd_scopes
+                    .get(&(syscall_args[0] as i64))
+                    .copied(),
                 retval.filter(|retval| *retval >= 0),
             ) {
                 // If the trace does not show whether the listener is bound
@@ -889,26 +726,20 @@ fn track_network_access(
                 };
                 trace_analysis
                     .observed_network
-                    .insert(format!("fd {} (network descriptor)", args[0]));
-                trace_analysis
-                    .fd_to_path_map
-                    .insert(accepted_fd, TrackedFd::Network { scope });
+                    .insert(format!("fd {} (network descriptor)", syscall_args[0]));
+                trace_analysis.network_fd_scopes.insert(accepted_fd, scope);
                 trace_analysis.policy_network = trace_analysis.policy_network.max(scope);
             }
         }
 
         "connect" | "bind" | "sendto" if has_syscall_succeeded(syscall, retval, errno) => {
-            let fd = args[0] as i64;
+            let fd = syscall_args[0] as i64;
             if let Some((scope, endpoint)) = socket_address_scope(decoded_args) {
                 trace_analysis
                     .observed_network
                     .insert(format!("{endpoint} (endpoint)"));
                 widen_network_fd(fd, scope, trace_analysis);
-            } else if let Some(current_scope) = trace_analysis
-                .fd_to_path_map
-                .get(&fd)
-                .and_then(TrackedFd::network_scope)
-            {
+            } else if let Some(current_scope) = trace_analysis.network_fd_scopes.get(&fd).copied() {
                 let (scope, endpoint) = {
                     // sendto without an address uses the socket's connected
                     // peer, so keep its known scope. For other missing address
@@ -930,12 +761,8 @@ fn track_network_access(
         "listen" | "recvfrom" | "sendmsg" | "recvmsg"
             if retval.is_some_and(|retval| retval >= 0) =>
         {
-            let fd = args[0] as i64;
-            if let Some(scope) = trace_analysis
-                .fd_to_path_map
-                .get(&fd)
-                .and_then(TrackedFd::network_scope)
-            {
+            let fd = syscall_args[0] as i64;
+            if let Some(scope) = trace_analysis.network_fd_scopes.get(&fd).copied() {
                 // Successful I/O proves that networking is required. If no
                 // endpoint was decoded, use Unrestricted because the trace
                 // does not show that the traffic stayed on loopback.
@@ -986,31 +813,14 @@ fn socket_address_scope(decoded_args: Option<&Value>) -> Option<(sandbox::Networ
 // later loopback event must not undo an earlier unrestricted event.
 fn widen_network_fd(fd: i64, scope: sandbox::Network, trace_analysis: &mut TraceAnalysis) {
     let current = trace_analysis
-        .fd_to_path_map
+        .network_fd_scopes
         .get(&fd)
-        .and_then(TrackedFd::network_scope)
+        .copied()
         .unwrap_or_default();
-    trace_analysis.fd_to_path_map.insert(
-        fd,
-        TrackedFd::Network {
-            scope: current.max(scope),
-        },
-    );
+    trace_analysis
+        .network_fd_scopes
+        .insert(fd, current.max(scope));
     trace_analysis.policy_network = trace_analysis.policy_network.max(scope);
-}
-
-// Determine whether a read grant permits execution using captured file modes
-// and non-executable path restrictions.
-fn read_is_executable(grants: &FilesystemGrants, path: &Path) -> bool {
-    if path.starts_with("/sys") || grants.non_exec_paths.contains(path) {
-        return false;
-    }
-    grants.file_execution.get(path).copied().unwrap_or_else(|| {
-        !grants
-            .non_exec_paths
-            .iter()
-            .any(|parent| path.starts_with(parent))
-    })
 }
 
 // Remove paths already covered by an ancestor with the same permissions.
@@ -1028,7 +838,7 @@ fn read_is_executable(grants: &FilesystemGrants, path: &Path) -> bool {
 fn collapse_paths(paths: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
     let mut collapsed_paths = BTreeSet::new();
     for path in paths {
-        if !is_covered(path, &collapsed_paths) {
+        if !is_path_covered_by_grants(path, &collapsed_paths) {
             collapsed_paths.insert(path.clone());
         }
     }
@@ -1038,7 +848,7 @@ fn collapse_paths(paths: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
 // Check whether a grant matches the path or is its ancestor.
 // If either path contains `..`, return true only when both paths are equal.
 // For example, /data does not cover /data/../secret.
-fn is_covered(path: &Path, paths: &BTreeSet<PathBuf>) -> bool {
+fn is_path_covered_by_grants(path: &Path, paths: &BTreeSet<PathBuf>) -> bool {
     paths.iter().any(|grant| {
         path == grant
             || (!path
@@ -1129,14 +939,11 @@ fn render_profile(
     .unwrap();
 
     // Generate filesystem grants.
-    let has_cwd = !trace_analysis.cwd_grants.is_empty();
-    if has_cwd {
-        writeln!(
-            source,
-            "    let cwd = std::env::current_dir().unwrap_or_default();"
-        )
-        .unwrap();
-    }
+    writeln!(
+        source,
+        "    let cwd = std::env::current_dir().unwrap_or_default();"
+    )
+    .unwrap();
     render_filesystem_grants(&mut source, trace_analysis);
 
     // Generate network rules.
@@ -1163,26 +970,14 @@ fn render_profile(
     source
 }
 
-// CWD-anchored observations share the first read/execute entry. A failed CWD
+// Emit blanket CWD read/execute access alongside observed path-specific grants. A failed CWD
 // lookup or non-UTF-8 CWD produces an empty string, which the existence check skips.
 fn render_filesystem_grants(source: &mut String, trace_analysis: &TraceAnalysis) {
     let mut groups: BTreeMap<&str, Vec<&Path>> = BTreeMap::new();
-    let grants = &trace_analysis.absolute_grants;
-    for path in &grants.policy_read_paths {
-        let method = if !read_is_executable(grants, path)
-            || grants
-                .policy_device_paths
-                .iter()
-                .chain(&grants.policy_read_write_paths)
-                .any(|restricted| restricted.starts_with(path))
-        {
-            "read"
-        } else {
-            "read_exec"
-        };
-        groups.entry(method).or_default().push(path);
-    }
+    let grants = &trace_analysis.policy_filesystem;
     for (method, paths) in [
+        ("read", &grants.policy_read_paths),
+        ("read_exec", &grants.policy_read_exec_paths),
         ("read_write", &grants.policy_read_write_paths),
         ("device", &grants.policy_device_paths),
     ] {
@@ -1191,13 +986,6 @@ fn render_filesystem_grants(source: &mut String, trace_analysis: &TraceAnalysis)
             .or_default()
             .extend(paths.iter().map(PathBuf::as_path));
     }
-    groups.entry("device").or_default().extend(
-        trace_analysis
-            .cwd_grants
-            .policy_device_paths
-            .iter()
-            .map(PathBuf::as_path),
-    );
     for (method, comment) in [
         ("read", "Read-only paths."),
         ("read_exec", "Read and execute paths."),
@@ -1205,7 +993,7 @@ fn render_filesystem_grants(source: &mut String, trace_analysis: &TraceAnalysis)
         ("device", "Device access."),
     ] {
         let paths = groups.get(method).map(Vec::as_slice).unwrap_or_default();
-        let include_cwd = method == "read_exec" && !trace_analysis.cwd_grants.is_empty();
+        let include_cwd = method == "read_exec";
         if paths.is_empty() && !include_cwd {
             continue;
         }
@@ -1224,10 +1012,8 @@ fn render_filesystem_grants(source: &mut String, trace_analysis: &TraceAnalysis)
         }
         writeln!(source, "    ] {{").unwrap();
         writeln!(source, "        let path = std::path::Path::new(path);").unwrap();
-        if method == "device" && !trace_analysis.cwd_grants.policy_device_paths.is_empty() {
-            writeln!(source, "        let resolved_path = cwd.join(path);").unwrap();
-            writeln!(source, "        let path = resolved_path.as_path();").unwrap();
-        }
+        writeln!(source, "        let resolved_path = cwd.join(path);").unwrap();
+        writeln!(source, "        let path = resolved_path.as_path();").unwrap();
         writeln!(source, "        if path.exists() {{").unwrap();
         writeln!(source, "            profile = profile.{method}(path);").unwrap();
         writeln!(source, "        }}").unwrap();
@@ -1302,7 +1088,7 @@ fn generate_syscall_denials(
         .iter()
         .filter(|entry| {
             entry.enforcement == sandbox::Enforcement::Mandatory
-                || !syscall_was_observed(entry.name, trace_analysis)
+                || !was_syscall_observed(entry.name, trace_analysis)
         })
         .map(|entry| entry.name.to_string())
         .collect()
@@ -1316,12 +1102,12 @@ fn observed_policy_denials(
 ) -> Vec<String> {
     syscall_denylist
         .iter()
-        .filter(|entry| syscall_was_observed(entry.name, trace_analysis))
+        .filter(|entry| was_syscall_observed(entry.name, trace_analysis))
         .map(|entry| entry.name.to_string())
         .collect()
 }
 
-fn syscall_was_observed(name: &str, trace_analysis: &TraceAnalysis) -> bool {
+fn was_syscall_observed(name: &str, trace_analysis: &TraceAnalysis) -> bool {
     trace_analysis.observed_syscalls.contains(name)
 }
 
@@ -1382,6 +1168,524 @@ fn rust_string(value: &str) -> String {
 mod tests {
     use super::*;
 
+    #[derive(Default)]
+    struct FilePath<'a> {
+        syscall_path_arg: &'a str,
+        path_base: Option<&'a Value>,
+        path_metadata: Option<&'a Value>,
+    }
+
+    fn track_test_filesystem_access(
+        syscall: &str,
+        syscall_args: [u64; 6],
+        file_path: FilePath<'_>,
+        retval: Option<i64>,
+        errno: Option<i64>,
+        trace_analysis: &mut TraceAnalysis,
+    ) {
+        let mut decoded_args = serde_json::json!({"path": file_path.syscall_path_arg});
+        if let Some(path_base) = file_path.path_base {
+            decoded_args["path_base"] = path_base.clone();
+        }
+        let event = serde_json::json!({"path_metadata": file_path.path_metadata});
+        track_filesystem_access(
+            syscall,
+            syscall_args,
+            retval,
+            errno,
+            Some(&decoded_args),
+            &event,
+            trace_analysis,
+        );
+    }
+
+    #[test]
+    fn symlink_paths_receive_matching_grants() {
+        for (file_type, is_exec, flags, method) in [
+            ("regular_file", false, 0, "read"),
+            ("regular_file", true, 0, "read_exec"),
+            ("regular_file", true, O_RDWR, "read_write"),
+            ("character_device", false, 0, "device"),
+            ("directory", true, 0, "read_exec"),
+        ] {
+            let mut analysis = analyze_events(&[serde_json::json!({
+                "event": "syscall", "syscall": "openat",
+                "args": [AT_FDCWD, 0, flags, 0, 0, 0], "result": 5,
+                "decoded_args": {"path": "/aliases/item"},
+                "path_metadata": {"type": file_type, "is_exec": is_exec, "path": "/targets/item"}
+            })]);
+            normalize_filesystem_grants(&mut analysis);
+            let source = render_profile("vm", "vm_worker", &analysis, &[]);
+            for path in ["/aliases/item", "/targets/item"] {
+                assert!(has_generated_grant(&source, method, path), "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn symlink_cwd_paths_keep_precise_matching_permissions() {
+        for (flags, method) in [(0, "read"), (O_RDWR, "read_write")] {
+            let mut analysis = analyze_events(&[
+                serde_json::json!({"event": "trace_started", "cwd": "/work"}),
+                serde_json::json!({
+                    "event": "syscall", "syscall": "openat",
+                    "args": [AT_FDCWD, 0, flags, 0, 0, 0], "result": 5,
+                    "decoded_args": {"path_base": "/work", "path": "config"},
+                    "path_metadata": {"type": "regular_file", "is_exec": false, "path": "/shared/config"}
+                }),
+            ]);
+            normalize_filesystem_grants(&mut analysis);
+            let source = render_profile("vm", "vm_worker", &analysis, &[]);
+            assert!(has_generated_grant(&source, method, "config"), "{source}");
+            assert!(
+                has_generated_grant(&source, method, "/shared/config"),
+                "{source}"
+            );
+            assert!(source.contains("cwd.join(path)"));
+        }
+    }
+
+    #[test]
+    fn symlink_aliases_keep_independent_ancestor_restrictions() {
+        let mut analysis = analyze_events(&[
+            serde_json::json!({
+                "event": "syscall", "syscall": "openat", "result": 5,
+                "args": [AT_FDCWD, 0, 0, 0, 0, 0],
+                "decoded_args": {"path": "/aliases/item"},
+                "path_metadata": {"type": "directory", "is_exec": true, "path": "/targets/item"}
+            }),
+            serde_json::json!({
+                "event": "syscall", "syscall": "openat", "result": 6,
+                "args": [AT_FDCWD, 0, O_RDWR, 0, 0, 0],
+                "decoded_args": {"path": "/targets/item/state"}
+            }),
+        ]);
+        normalize_filesystem_grants(&mut analysis);
+        let source = render_profile("vm", "vm_worker", &analysis, &[]);
+        assert!(
+            has_generated_grant(&source, "read_exec", "/aliases/item"),
+            "{source}"
+        );
+        assert!(
+            has_generated_grant(&source, "read", "/targets/item"),
+            "{source}"
+        );
+    }
+
+    #[test]
+    fn identical_or_unavailable_metadata_paths_do_not_add_target_grants() {
+        for path in [
+            Value::Null,
+            serde_json::json!("/aliases/item"),
+            serde_json::json!("relative"),
+            serde_json::json!("/targets/item (deleted)"),
+        ] {
+            let analysis = analyze_events(&[serde_json::json!({
+                "event": "syscall", "syscall": "openat", "result": 5,
+                "args": [AT_FDCWD, 0, 0, 0, 0, 0],
+                "decoded_args": {"path": "/aliases/item"},
+                "path_metadata": {"type": "regular_file", "is_exec": false, "path": path}
+            })]);
+            assert_eq!(
+                analysis.policy_filesystem.policy_read_paths,
+                BTreeSet::from([PathBuf::from("/aliases/item")])
+            );
+        }
+    }
+
+    #[test]
+    fn symlink_target_restrictions_do_not_restrict_executable_alias_parent() {
+        let mut analysis = analyze_events(&[
+            serde_json::json!({
+                "event": "syscall", "syscall": "openat", "result": 5,
+                "args": [AT_FDCWD, 0, 0, 0, 0, 0],
+                "decoded_args": {"path": "/aliases"},
+                "path_metadata": {"type": "directory", "is_exec": true, "path": "/aliases"}
+            }),
+            serde_json::json!({
+                "event": "syscall", "syscall": "openat", "result": 6,
+                "args": [AT_FDCWD, 0, 0, 0, 0, 0],
+                "decoded_args": {"path": "/aliases/item"},
+                "path_metadata": {"type": "regular_file", "is_exec": true, "path": "/sys/item"}
+            }),
+        ]);
+        normalize_filesystem_grants(&mut analysis);
+        let source = render_profile("vm", "vm_worker", &analysis, &[]);
+        assert!(
+            has_generated_grant(&source, "read_exec", "/aliases"),
+            "{source}"
+        );
+        assert!(
+            !has_generated_grant(&source, "read", "/aliases/item"),
+            "{source}"
+        );
+        assert!(
+            has_generated_grant(&source, "read", "/sys/item"),
+            "{source}"
+        );
+    }
+
+    #[test]
+    fn symlink_aliases_accumulate_execute_evidence_per_path() {
+        for observations in [
+            [("/aliases/first", false), ("/aliases/second", true)],
+            [("/aliases/second", true), ("/aliases/first", false)],
+        ] {
+            let events = observations.map(|(path, is_exec)| serde_json::json!({
+                "event": "syscall", "syscall": "openat", "result": 5,
+                "args": [AT_FDCWD, 0, 0, 0, 0, 0],
+                "decoded_args": {"path": path},
+                "path_metadata": {"type": "regular_file", "is_exec": is_exec, "path": "/targets/item"}
+            }));
+            let mut analysis = analyze_events(&events);
+            normalize_filesystem_grants(&mut analysis);
+            let source = render_profile("vm", "vm_worker", &analysis, &[]);
+            assert!(
+                has_generated_grant(&source, "read", "/aliases/first"),
+                "{source}"
+            );
+            for path in ["/aliases/second", "/targets/item"] {
+                assert!(has_generated_grant(&source, "read_exec", path), "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn symlink_paths_keep_independent_write_requirements() {
+        for (alias, cwd) in [("/etc/alias", None), ("config", Some("/work"))] {
+            for reverse in [false, true] {
+                let mut events = vec![
+                    serde_json::json!({
+                        "event": "syscall", "syscall": "openat", "result": 5,
+                        "args": [AT_FDCWD, 0, 0, 0, 0, 0],
+                        "decoded_args": {"path_base": cwd, "path": alias},
+                        "path_metadata": {
+                            "type": "regular_file", "is_exec": false, "path": "/run/file"
+                        }
+                    }),
+                    serde_json::json!({
+                        "event": "syscall", "syscall": "openat", "result": 6,
+                        "args": [AT_FDCWD, 0, O_RDWR, 0, 0, 0],
+                        "decoded_args": {"path": "/run/file"},
+                        "path_metadata": {
+                            "type": "regular_file", "is_exec": false, "path": "/run/file"
+                        }
+                    }),
+                ];
+                if reverse {
+                    events.reverse();
+                }
+                if let Some(cwd) = cwd {
+                    events.insert(0, serde_json::json!({"event": "trace_started", "cwd": cwd}));
+                }
+                let mut analysis = analyze_events(&events);
+                normalize_filesystem_grants(&mut analysis);
+                let source = render_profile("vm", "vm_worker", &analysis, &[]);
+                assert!(has_generated_grant(&source, "read", alias), "{source}");
+                assert!(
+                    has_generated_grant(&source, "read_write", "/run/file"),
+                    "{source}"
+                );
+                assert!(
+                    !has_generated_grant(&source, "read_write", alias),
+                    "{source}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn symlink_cwd_grants_preserve_parent_components() {
+        let mut analysis = analyze_events(&[
+            serde_json::json!({"event": "trace_started", "cwd": "/work"}),
+            serde_json::json!({
+                "event": "syscall", "syscall": "openat", "result": 5,
+                "args": [AT_FDCWD, 0, 0, 0, 0, 0],
+                "decoded_args": {"path_base": "/work", "path": "alias/../config"},
+                "path_metadata": {"type": "regular_file", "is_exec": false, "path": "/outside/config"}
+            }),
+        ]);
+        assert!(
+            analysis
+                .observed_filesystem_paths
+                .contains("/work/alias/../config, RO, SUCCESS")
+        );
+        normalize_filesystem_grants(&mut analysis);
+        let source = render_profile("vm", "vm_worker", &analysis, &[]);
+        assert!(
+            has_generated_grant(&source, "read", "alias/../config"),
+            "{source}"
+        );
+        assert!(
+            has_generated_grant(&source, "read", "/outside/config"),
+            "{source}"
+        );
+    }
+
+    #[test]
+    fn requested_and_accessed_paths_use_the_same_cwd_conversion() {
+        for (requested, accessed, relative_paths, absolute_paths, additional_observations) in [
+            ("/work/config", "/work/config", vec!["config"], vec![], 0),
+            (
+                "config",
+                "/work/target",
+                vec!["config", "target"],
+                vec![],
+                1,
+            ),
+            (
+                "/work/config",
+                "/outside/config",
+                vec!["config"],
+                vec!["/outside/config"],
+                1,
+            ),
+            (
+                "/outside/config",
+                "/work/config",
+                vec!["config"],
+                vec!["/outside/config"],
+                1,
+            ),
+            ("/work", "/work", vec!["."], vec![], 0),
+            (
+                "/worker/config",
+                "/worker/config",
+                vec![],
+                vec!["/worker/config"],
+                0,
+            ),
+            (
+                "/work/link/../config",
+                "/work/target",
+                vec!["link/../config", "target"],
+                vec![],
+                1,
+            ),
+        ] {
+            let analysis = analyze_events(&[
+                serde_json::json!({"event": "trace_started", "cwd": "/work"}),
+                serde_json::json!({
+                    "event": "syscall", "syscall": "openat", "result": 5,
+                    "args": [AT_FDCWD, 0, 0, 0, 0, 0],
+                    "decoded_args": {"path_base": "/work", "path": requested},
+                    "path_metadata": {"type": "regular_file", "is_exec": false, "path": accessed}
+                }),
+            ]);
+            assert_eq!(
+                analysis.policy_filesystem.policy_read_paths,
+                relative_paths
+                    .into_iter()
+                    .chain(absolute_paths)
+                    .map(PathBuf::from)
+                    .collect(),
+                "{requested} -> {accessed}"
+            );
+            assert_eq!(
+                analysis.observed_filesystem_paths.len(),
+                additional_observations + 1
+            );
+        }
+    }
+
+    #[test]
+    fn directory_fd_lookups_use_recorded_bases_without_reusing_requested_aliases() {
+        let analysis = analyze_events(&[
+            serde_json::json!({"event": "trace_started", "cwd": "/work"}),
+            serde_json::json!({
+                "event": "syscall", "syscall": "openat", "result": 5,
+                "args": [AT_FDCWD, 0, 0, 0, 0, 0],
+                "decoded_args": {"path_base": "/work", "path": "alias"},
+                "path_metadata": {"type": "directory", "is_exec": true, "path": "/shared/data"}
+            }),
+            serde_json::json!({
+                "event": "syscall", "syscall": "dup", "result": 8,
+                "args": [5, 0, 0, 0, 0, 0]
+            }),
+            serde_json::json!({
+                "event": "syscall", "syscall": "openat", "result": 6,
+                "args": [8, 0, O_RDWR, 0, 0, 0],
+                "decoded_args": {"path_base": "/shared/data", "path": "child/../file"}
+            }),
+        ]);
+        assert_eq!(
+            analysis.policy_filesystem.policy_read_write_paths,
+            BTreeSet::from([PathBuf::from("/shared/data/child/../file")])
+        );
+    }
+
+    #[test]
+    fn lookup_bases_do_not_replace_the_recorded_initial_cwd() {
+        let analysis = analyze_events(&[serde_json::json!({
+            "event": "syscall", "syscall": "openat", "result": 5,
+            "args": [AT_FDCWD, 0, 0, 0, 0, 0],
+            "decoded_args": {"path_base": "/work", "path": "config"}
+        })]);
+        assert!(analysis.initial_cwd.is_none());
+        assert_eq!(
+            analysis.policy_filesystem.policy_read_paths,
+            BTreeSet::from([PathBuf::from("/work/config")])
+        );
+    }
+
+    #[test]
+    fn unresolved_requested_paths_use_captured_absolute_grants() {
+        for dirfd in [AT_FDCWD, 123] {
+            let mut analysis = analyze_events(&[
+                serde_json::json!({"event": "trace_started", "cwd": "/work"}),
+                serde_json::json!({
+                    "event": "syscall", "syscall": "openat", "result": 5,
+                    "args": [dirfd, 0, 0, 0, 0, 0],
+                    "decoded_args": {"path_base": null, "path": "relative/item"},
+                    "path_metadata": {"type": "regular_file", "is_exec": false, "path": "/targets/item"}
+                }),
+            ]);
+            normalize_filesystem_grants(&mut analysis);
+            let source = render_profile("vm", "vm_worker", &analysis, &[]);
+            assert!(
+                has_generated_grant(&source, "read", "/targets/item"),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn paired_paths_record_both_observations_and_track_accessed_fd_target() {
+        let analysis = analyze_events(&[
+            serde_json::json!({"event": "trace_started", "cwd": "/work"}),
+            serde_json::json!({
+                "event": "syscall", "syscall": "openat", "result": 5,
+                "args": [AT_FDCWD, 0, 0, 0, 0, 0],
+                "decoded_args": {"path_base": "/work", "path": "alias"},
+                "path_metadata": {"type": "directory", "is_exec": true, "path": "/shared/data"}
+            }),
+        ]);
+        assert_eq!(
+            analysis.observed_filesystem_paths,
+            BTreeSet::from([
+                "/work/alias, RO, SUCCESS".to_string(),
+                "/shared/data, RO, SUCCESS".to_string(),
+            ])
+        );
+        assert_eq!(
+            analysis.policy_filesystem.policy_read_paths,
+            BTreeSet::from([PathBuf::from("alias"), PathBuf::from("/shared/data")])
+        );
+    }
+
+    #[test]
+    fn unavailable_requested_paths_do_not_use_invalid_or_failed_metadata() {
+        for (retval, path) in [
+            (5, "/targets/item (deleted)"),
+            (5, "relative/item"),
+            (-2, "/targets/item"),
+        ] {
+            let analysis = analyze_events(&[serde_json::json!({
+                "event": "syscall", "syscall": "openat", "result": retval,
+                "args": [AT_FDCWD, 0, 0, 0, 0, 0], "decoded_args": null,
+                "path_metadata": {"type": "regular_file", "is_exec": false, "path": path}
+            })]);
+            assert!(analysis.policy_filesystem.is_empty());
+            assert!(analysis.observed_filesystem_paths.is_empty());
+        }
+    }
+
+    #[test]
+    fn empty_paths_compare_bases_with_accessed_paths_and_record_matching_grants() {
+        let mut analysis = analyze_events(&[
+            serde_json::json!({"event": "trace_started", "cwd": "/work"}),
+            serde_json::json!({
+                "event": "syscall", "syscall": "statx", "result": 0,
+                "args": [5, 0, 4096, 0, 0, 0],
+                "decoded_args": {"path_base": "/work/alias", "path": ""},
+                "path_metadata": {"type": "regular_file", "is_exec": false, "path": "/shared/data"}
+            }),
+        ]);
+        normalize_filesystem_grants(&mut analysis);
+        let source = render_profile("vm", "vm_worker", &analysis, &[]);
+        assert!(has_generated_grant(&source, "read", "alias"), "{source}");
+        assert!(
+            has_generated_grant(&source, "read", "/shared/data"),
+            "{source}"
+        );
+        assert_eq!(
+            analysis.observed_filesystem_paths,
+            BTreeSet::from([
+                "/work/alias, RO, SUCCESS".to_string(),
+                "/shared/data, RO, SUCCESS".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn empty_paths_use_accessed_metadata_when_requested_base_is_unavailable() {
+        let mut analysis = analyze_events(&[serde_json::json!({
+            "event": "syscall", "syscall": "newfstatat", "result": 0,
+            "args": [5, 0, 0, 4096, 0, 0],
+            "decoded_args": {"path_base": null, "path": ""},
+            "path_metadata": {"type": "regular_file", "is_exec": false, "path": "/shared/data"}
+        })]);
+        normalize_filesystem_grants(&mut analysis);
+        let source = render_profile("vm", "vm_worker", &analysis, &[]);
+        assert!(
+            has_generated_grant(&source, "read", "/shared/data"),
+            "{source}"
+        );
+    }
+
+    #[test]
+    fn paths_outside_initial_cwd_receive_matching_absolute_grants() {
+        let mut analysis = analyze_events(&[
+            serde_json::json!({"event": "trace_started", "cwd": "/work"}),
+            serde_json::json!({
+                "event": "syscall", "syscall": "openat", "result": 5,
+                "args": [AT_FDCWD, 0, 0, 0, 0, 0],
+                "decoded_args": {"path_base": "/unrelated", "path": "alias"},
+                "path_metadata": {"type": "regular_file", "is_exec": false, "path": "/shared/data"}
+            }),
+        ]);
+        normalize_filesystem_grants(&mut analysis);
+        let source = render_profile("vm", "vm_worker", &analysis, &[]);
+        assert!(
+            has_generated_grant(&source, "read", "/unrelated/alias"),
+            "{source}"
+        );
+        assert!(
+            has_generated_grant(&source, "read", "/shared/data"),
+            "{source}"
+        );
+        assert_eq!(
+            analysis.observed_filesystem_paths,
+            BTreeSet::from([
+                "/unrelated/alias, RO, SUCCESS".to_string(),
+                "/shared/data, RO, SUCCESS".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn unknown_metadata_classifies_each_path_using_its_own_dev_prefix() {
+        for (requested_path, accessed_path) in [
+            ("/dev/alias", "/objects/target"),
+            ("/objects/target", "/dev/alias"),
+        ] {
+            let analysis = analyze_events(&[serde_json::json!({
+                "event": "syscall", "syscall": "openat", "result": 5,
+                "args": [AT_FDCWD, 0, 0, 0, 0, 0],
+                "decoded_args": {"path": requested_path},
+                "path_metadata": {"type": "unknown", "is_exec": null, "path": accessed_path}
+            })]);
+            assert_eq!(
+                analysis.policy_filesystem.policy_device_paths,
+                BTreeSet::from([PathBuf::from("/dev/alias")])
+            );
+            assert_eq!(
+                analysis.policy_filesystem.policy_read_paths,
+                BTreeSet::from([PathBuf::from("/objects/target")])
+            );
+        }
+    }
+
     fn has_generated_grant(source: &str, method: &str, path: &str) -> bool {
         source.split("\n    for path in [\n").skip(1).any(|block| {
             let (paths, body) = block.split_once("\n    ]").unwrap();
@@ -1395,20 +1699,147 @@ mod tests {
     }
 
     #[test]
-    fn folds_cwd_paths_into_first_read_exec_entry_and_returns_builder() {
+    fn removes_cwd_rx_grants_covered_by_blanket_access() {
         let mut analysis = TraceAnalysis::default();
-        analysis.absolute_grants.policy_read_paths.extend([
+        analysis
+            .policy_filesystem
+            .policy_read_paths
+            .extend([".", "libc.so.6", "glibc-hwcaps/x86-64-v2/libc.so.6"].map(PathBuf::from));
+        normalize_filesystem_grants(&mut analysis);
+        assert!(analysis.policy_filesystem.policy_read_paths.is_empty());
+        assert!(analysis.policy_filesystem.policy_read_exec_paths.is_empty());
+        let source = render_profile("vm", "vm_worker", &analysis, &[]);
+        assert!(source.contains("cwd.to_str().unwrap_or_default()"));
+        for path in [".", "libc.so.6", "glibc-hwcaps/x86-64-v2/libc.so.6"] {
+            assert!(!has_generated_grant(&source, "read_exec", path), "{source}");
+        }
+    }
+
+    #[test]
+    fn blanket_cwd_deduplication_preserves_restrictions_and_parent_components() {
+        let mut analysis = TraceAnalysis::default();
+        analysis.policy_filesystem.policy_read_paths.extend(
+            [
+                "data",
+                "data/tool",
+                "config",
+                "alias/../tool",
+                "../outside",
+                "library.so",
+                "/outside/tool",
+            ]
+            .map(PathBuf::from),
+        );
+        analysis.policy_filesystem.path_exec_map.extend([
+            (PathBuf::from("config"), false),
+            (PathBuf::from("data/tool"), true),
+        ]);
+        analysis
+            .policy_filesystem
+            .policy_read_write_paths
+            .insert(PathBuf::from("data/state"));
+        analysis
+            .policy_filesystem
+            .policy_device_paths
+            .insert(PathBuf::from("data/device"));
+        normalize_filesystem_grants(&mut analysis);
+        assert_eq!(
+            analysis.policy_filesystem.policy_read_paths,
+            ["data", "config"].map(PathBuf::from).into()
+        );
+        assert_eq!(
+            analysis.policy_filesystem.policy_read_exec_paths,
+            ["data/tool", "alias/../tool", "../outside", "/outside/tool"]
+                .map(PathBuf::from)
+                .into()
+        );
+        let source = render_profile("vm", "vm_worker", &analysis, &[]);
+        for (method, path) in [
+            ("read", "data"),
+            ("read", "config"),
+            ("read_exec", "data/tool"),
+            ("read_exec", "alias/../tool"),
+            ("read_exec", "../outside"),
+            ("read_exec", "/outside/tool"),
+            ("read_write", "data/state"),
+            ("device", "data/device"),
+        ] {
+            assert!(has_generated_grant(&source, method, path), "{source}");
+        }
+        assert!(!has_generated_grant(&source, "read_exec", "library.so"));
+        normalize_filesystem_grants(&mut analysis);
+        assert_eq!(render_profile("vm", "vm_worker", &analysis, &[]), source);
+    }
+
+    #[test]
+    fn read_only_cwd_preserves_relative_and_absolute_executable_grants() {
+        let mut analysis = TraceAnalysis::default();
+        analysis
+            .policy_filesystem
+            .policy_read_paths
+            .extend([".", "tool", "/outside/tool"].map(PathBuf::from));
+        analysis
+            .policy_filesystem
+            .path_exec_map
+            .extend([(PathBuf::from("."), false), (PathBuf::from("tool"), true)]);
+        normalize_filesystem_grants(&mut analysis);
+        let source = render_profile("vm", "vm_worker", &analysis, &[]);
+        for (method, path) in [
+            ("read", "."),
+            ("read_exec", "tool"),
+            ("read_exec", "/outside/tool"),
+        ] {
+            assert!(has_generated_grant(&source, method, path), "{source}");
+        }
+    }
+
+    #[test]
+    fn absolute_and_relative_grants_keep_independent_ancestor_permissions() {
+        let mut analysis = TraceAnalysis::default();
+        analysis
+            .policy_filesystem
+            .policy_read_paths
+            .extend(["/data", "/data/tool", "data/tool", "/state", "library"].map(PathBuf::from));
+        analysis.policy_filesystem.path_exec_map.extend([
+            (PathBuf::from("/data"), false),
+            (PathBuf::from("/data/tool"), true),
+        ]);
+        analysis
+            .policy_filesystem
+            .policy_read_write_paths
+            .insert(PathBuf::from("state/file"));
+        normalize_filesystem_grants(&mut analysis);
+        let source = render_profile("vm", "vm_worker", &analysis, &[]);
+        for (method, path) in [
+            ("read", "/data"),
+            ("read_exec", "/data/tool"),
+            ("read_exec", "/state"),
+            ("read_write", "state/file"),
+        ] {
+            assert!(has_generated_grant(&source, method, path), "{source}");
+        }
+        for path in ["data/tool", "library"] {
+            assert!(!has_generated_grant(&source, "read_exec", path), "{source}");
+        }
+    }
+
+    #[test]
+    fn emits_blanket_cwd_access_and_preserves_path_specific_grants() {
+        let mut analysis = TraceAnalysis::default();
+        analysis.policy_filesystem.policy_read_paths.extend([
             PathBuf::from("/sys/example"),
             PathBuf::from("/captured-only/library.so"),
         ]);
         analysis
-            .cwd_grants
+            .policy_filesystem
             .policy_read_paths
             .insert(PathBuf::from("library.so"));
-        for (grants, prefix) in [
-            (&mut analysis.absolute_grants, "/captured-only/"),
-            (&mut analysis.cwd_grants, ""),
-        ] {
+        analysis
+            .policy_filesystem
+            .path_exec_map
+            .insert(PathBuf::from("library.so"), false);
+        for prefix in ["/captured-only/", ""] {
+            let grants = &mut analysis.policy_filesystem;
             grants
                 .policy_read_write_paths
                 .insert(PathBuf::from(format!("{prefix}state")));
@@ -1418,13 +1849,26 @@ mod tests {
         }
         normalize_filesystem_grants(&mut analysis);
         assert_eq!(
-            analysis.cwd_grants.policy_read_paths,
-            BTreeSet::from([PathBuf::from(".")])
+            analysis.policy_filesystem.policy_read_paths,
+            BTreeSet::from([PathBuf::from("library.so"), PathBuf::from("/sys/example"),])
         );
-        assert!(analysis.cwd_grants.policy_read_write_paths.is_empty());
         assert_eq!(
-            analysis.cwd_grants.policy_device_paths,
-            BTreeSet::from([PathBuf::from("device")])
+            analysis.policy_filesystem.policy_read_exec_paths,
+            BTreeSet::from([PathBuf::from("/captured-only/library.so")])
+        );
+        assert_eq!(
+            analysis.policy_filesystem.policy_read_write_paths,
+            BTreeSet::from([
+                PathBuf::from("state"),
+                PathBuf::from("/captured-only/state")
+            ])
+        );
+        assert_eq!(
+            analysis.policy_filesystem.policy_device_paths,
+            BTreeSet::from([
+                PathBuf::from("device"),
+                PathBuf::from("/captured-only/device")
+            ])
         );
         let source = render_profile("vm", "vm_worker", &analysis, &[]);
         for (method, path) in [
@@ -1432,6 +1876,9 @@ mod tests {
             ("read_exec", "/captured-only/library.so"),
             ("read_write", "/captured-only/state"),
             ("device", "/captured-only/device"),
+            ("read", "library.so"),
+            ("read_write", "state"),
+            ("device", "device"),
         ] {
             assert!(has_generated_grant(&source, method, path));
             assert_eq!(
@@ -1461,9 +1908,7 @@ mod tests {
         assert!(!source.contains(".flatten()"));
         assert!(source.contains("let resolved_path = cwd.join(path);"));
         assert!(has_generated_grant(&source, "device", "device"));
-        for path in ["library.so", "state", "device-info"] {
-            assert!(!source.contains(&rust_string(path)));
-        }
+        assert!(!source.contains(&rust_string("device-info")));
         assert!(source.contains("pub fn vm_worker() -> Builder {"));
         assert!(source.contains("\n    profile\n"));
         assert!(!source.contains("Result<Builder>"));
@@ -1490,10 +1935,18 @@ mod tests {
     }
 
     #[test]
+    fn emits_blanket_cwd_access_without_cwd_observations() {
+        let source = render_profile("vm", "vm_worker", &TraceAnalysis::default(), &[]);
+        assert!(source.contains("let cwd = std::env::current_dir().unwrap_or_default();"));
+        assert!(source.contains("cwd.to_str().unwrap_or_default()"));
+        assert!(source.contains("profile = profile.read_exec(path);"));
+    }
+
+    #[test]
     fn generates_read_exec_loop_for_cwd_without_absolute_candidates() {
         let mut analysis = TraceAnalysis::default();
         analysis
-            .cwd_grants
+            .policy_filesystem
             .policy_read_paths
             .insert(PathBuf::from("missing.so"));
         normalize_filesystem_grants(&mut analysis);
@@ -1506,7 +1959,7 @@ mod tests {
         assert!(source.contains("\n    ] {\n"));
         assert!(source.contains("let path = std::path::Path::new(path);"));
         assert!(!source.contains(".flatten()"));
-        assert!(!source.contains("\"missing.so\""));
+        assert!(!has_generated_grant(&source, "read_exec", "missing.so"));
         assert!(!source.contains("profile.read_write("));
     }
 
@@ -1664,9 +2117,9 @@ mod tests {
                     "event": "syscall", "syscall": "open",
                     "args": [12345, flags, 0o755, 0, 0, 0], "result": retval,
                     "decoded_args": {"path": path},
-                    "opened_file": if *retval >= 0 {
+                    "path_metadata": if *retval >= 0 {
                         serde_json::json!({
-                            "path": path, "file_type": "regular_file", "mode": 0o100640
+                            "path": path, "type": "regular_file", "is_exec": false
                         })
                     } else {
                         Value::Null
@@ -1677,11 +2130,12 @@ mod tests {
         events.push(serde_json::json!({
             "event": "syscall", "syscall": "open",
             "args": [12345, 0, 0, 0, 0, 0], "result": 11,
-            "opened_file": {
-                "path": "/captured-only/device", "file_type": "character_device"
+            "path_metadata": {
+                "path": "/captured-only/device", "type": "character_device"
             }
         }));
-        let analysis = analyze_events(&events);
+        let mut analysis = analyze_events(&events);
+        normalize_filesystem_grants(&mut analysis);
         let source = render_profile("vm", "vm_worker", &analysis, &[]);
         for (name, flags, retval) in cases {
             let path = format!("/captured-only/{name}");
@@ -1695,17 +2149,7 @@ mod tests {
                 if flags == 0 { "RO" } else { "RW" },
                 if retval >= 0 { "SUCCESS" } else { "EACCES" }
             )));
-            if retval >= 0 {
-                assert_eq!(
-                    analysis.fd_to_path_map.get(&retval),
-                    Some(&TrackedFd::Filesystem {
-                        absolute_path: PathBuf::from(path),
-                        cwd_relative_path: None,
-                    })
-                );
-            }
         }
-        assert_eq!(analysis.fd_to_path_map.len(), 7);
         assert!(has_generated_grant(
             &source,
             "device",
@@ -1725,8 +2169,8 @@ mod tests {
                 "decoded_args": {
                     "path": "state", "path_base": "/captured-only/work"
                 },
-                "opened_file": {
-                    "path": "/captured-only/work/state", "file_type": "directory"
+                "path_metadata": {
+                    "path": "/captured-only/work/state", "type": "directory"
                 }
             }),
             serde_json::json!({
@@ -1740,35 +2184,30 @@ mod tests {
             serde_json::json!({
                 "event": "syscall", "syscall": "openat",
                 "args": [7, 0, 0, 0, 0, 0], "result": 8,
-                "decoded_args": {"path": "data"},
-                "opened_file": {
-                    "path": "/captured-only/work/state/data", "file_type": "regular_file"
+                "decoded_args": {"path_base": "/captured-only/work/state", "path": "data"},
+                "path_metadata": {
+                    "path": "/captured-only/work/state/data", "type": "regular_file"
                 }
             }),
         ]);
-        assert!(!analysis.fd_to_path_map.contains_key(&5));
-        for (fd, relative) in [(7, "state"), (8, "state/data")] {
-            assert_eq!(
-                analysis.fd_to_path_map.get(&fd),
-                Some(&TrackedFd::Filesystem {
-                    absolute_path: Path::new("/captured-only/work").join(relative),
-                    cwd_relative_path: Some(PathBuf::from(relative)),
-                })
-            );
+        for relative in ["state", "state/data"] {
             assert!(
                 analysis
-                    .cwd_grants
+                    .policy_filesystem
                     .policy_read_paths
                     .contains(Path::new(relative))
             );
         }
-        assert!(analysis.absolute_grants.policy_read_paths.is_empty());
+        assert_eq!(
+            analysis.policy_filesystem.policy_read_paths,
+            BTreeSet::from([PathBuf::from("state"), PathBuf::from("state/data")])
+        );
     }
 
     #[test]
     fn classifies_write_and_implicit_paths() {
         let mut trace_analysis = TraceAnalysis::default();
-        track_filesystem_path(
+        track_test_filesystem_access(
             "openat",
             [AT_FDCWD, 0, O_RDWR | O_CREAT, 0, 0, 0],
             FilePath {
@@ -1779,7 +2218,7 @@ mod tests {
             None,
             &mut trace_analysis,
         );
-        track_filesystem_path(
+        track_test_filesystem_access(
             "newfstatat",
             [AT_FDCWD, 0, 0, 0, 0, 0],
             FilePath {
@@ -1793,10 +2232,15 @@ mod tests {
         normalize_filesystem_grants(&mut trace_analysis);
 
         assert_eq!(
-            trace_analysis.absolute_grants.policy_read_write_paths,
+            trace_analysis.policy_filesystem.policy_read_write_paths,
             BTreeSet::from([PathBuf::from("/var/lib/openvmm/state")])
         );
-        assert!(trace_analysis.absolute_grants.policy_read_paths.is_empty());
+        assert!(
+            trace_analysis
+                .policy_filesystem
+                .policy_read_paths
+                .is_empty()
+        );
         assert_eq!(
             trace_analysis.observed_filesystem_paths,
             BTreeSet::from([
@@ -1808,12 +2252,12 @@ mod tests {
 
     #[test]
     fn observed_files_do_not_grant_their_parent_directory() {
-        let analysis = analyze_events(&[
+        let mut analysis = analyze_events(&[
             serde_json::json!({
                 "event": "syscall", "syscall": "openat",
                 "args": [AT_FDCWD, 0, 0, 0, 0, 0], "result": 5,
                 "decoded_args": {"path": "/etc/hosts"},
-                "opened_file": {"file_type": "regular_file", "path": "/etc/hosts"}
+                "path_metadata": {"type": "regular_file", "path": "/etc/hosts"}
             }),
             serde_json::json!({
                 "event": "syscall", "syscall": "openat",
@@ -1823,29 +2267,30 @@ mod tests {
             serde_json::json!({
                 "event": "syscall", "syscall": "openat",
                 "args": [AT_FDCWD, 0, 0, 0, 0, 0], "result": -2,
-                "decoded_args": {"path": "/etc/missing"}, "opened_file": null
+                "decoded_args": {"path": "/etc/missing"}, "path_metadata": null
             }),
         ]);
         assert_eq!(
-            analysis.absolute_grants.policy_read_paths,
+            analysis.policy_filesystem.policy_read_paths,
             BTreeSet::from([
                 PathBuf::from("/etc/hosts"),
                 PathBuf::from("/etc/hostname"),
                 PathBuf::from("/etc/missing"),
             ])
         );
+        normalize_filesystem_grants(&mut analysis);
         let source = render_profile("vm", "vm_worker", &analysis, &[]);
         assert!(!has_generated_grant(&source, "read_exec", "/etc"));
     }
 
     #[test]
     fn observed_read_directory_allows_non_executable_exact_write_exception() {
-        let analysis = analyze_events(&[
+        let mut analysis = analyze_events(&[
             serde_json::json!({
                 "event": "syscall", "syscall": "openat",
                 "args": [AT_FDCWD, 0, 0, 0, 0, 0], "result": 5,
                 "decoded_args": {"path": "/captured-only/config"},
-                "opened_file": {"file_type": "directory", "path": "/captured-only/config"}
+                "path_metadata": {"type": "directory", "path": "/captured-only/config"}
             }),
             serde_json::json!({
                 "event": "syscall", "syscall": "openat",
@@ -1853,6 +2298,7 @@ mod tests {
                 "decoded_args": {"path": "/captured-only/config/state"}
             }),
         ]);
+        normalize_filesystem_grants(&mut analysis);
         let source = render_profile("vm", "vm_worker", &analysis, &[]);
         assert!(has_generated_grant(
             &source,
@@ -1864,7 +2310,7 @@ mod tests {
             "read_write",
             "/captured-only/config/state"
         ));
-        assert!(!source.contains(".read_exec("));
+        assert_eq!(source.matches("profile.read_exec(path)").count(), 1);
     }
 
     #[test]
@@ -1883,7 +2329,7 @@ mod tests {
                 "read_exec",
             ),
             ("access-only", "faccessat2", Some(0o100400), 0, 0, "read"),
-            ("legacy", "openat", None, 5, 0, "read_exec"),
+            ("missing-exec", "openat", None, 5, 0, "read_exec"),
             ("failed", "openat", Some(0o100644), -13, 0, "read_exec"),
             (
                 "writable-exec",
@@ -1897,30 +2343,29 @@ mod tests {
         for (name, syscall, mode, retval, flags, _) in cases {
             let path = format!("/captured-only/{name}");
             let metadata = serde_json::json!({
-                "file_type": "regular_file", "mode": mode, "path": path
+                "type": "regular_file", "is_exec": mode.map(|mode| mode & 0o111 != 0), "path": path
             });
             events.push(serde_json::json!({
                 "event": "syscall", "syscall": syscall,
                 "args": [AT_FDCWD, 0, flags, 0, 0, 0], "result": retval,
                 "decoded_args": {"path": path},
-                "opened_file": if syscall == "openat" { metadata.clone() } else { Value::Null },
-                "path_metadata": if syscall != "openat" { metadata } else { Value::Null }
+                "path_metadata": metadata
             }));
         }
         for (name, metadata, method) in [
             (
                 "directory",
-                serde_json::json!({"file_type": "directory", "mode": 0o40755}),
+                serde_json::json!({"type": "directory", "is_exec": true}),
                 "read_exec",
             ),
             (
-                "missing-mode",
-                serde_json::json!({"file_type": "regular_file"}),
+                "missing-exec-bit",
+                serde_json::json!({"type": "regular_file"}),
                 "read_exec",
             ),
             (
-                "invalid-mode",
-                serde_json::json!({"file_type": "regular_file", "mode": "0644"}),
+                "invalid-exec-bit",
+                serde_json::json!({"type": "regular_file", "is_exec": "invalid"}),
                 "read_exec",
             ),
         ] {
@@ -1928,9 +2373,10 @@ mod tests {
                 "event": "syscall", "syscall": "openat",
                 "args": [AT_FDCWD, 0, 0, 0, 0, 0], "result": 5,
                 "decoded_args": {"path": format!("/captured-only/{name}")},
-                "opened_file": metadata
+                "path_metadata": metadata
             }));
-            let analysis = analyze_events(&events);
+            let mut analysis = analyze_events(&events);
+            normalize_filesystem_grants(&mut analysis);
             let source = render_profile("vm", "vm_worker", &analysis, &[]);
             assert!(has_generated_grant(
                 &source,
@@ -1954,19 +2400,19 @@ mod tests {
     }
 
     #[test]
-    fn executable_mode_evidence_is_order_independent_and_survives_parent_pruning() {
+    fn execution_evidence_is_order_independent_and_survives_parent_pruning() {
         let mut events = vec![
             serde_json::json!({
                 "event": "syscall", "syscall": "openat",
                 "args": [AT_FDCWD, 0, 0, 0, 0, 0], "result": 5,
                 "decoded_args": {"path": "/captured-only"},
-                "opened_file": {"file_type": "directory", "mode": 0o40755}
+                "path_metadata": {"type": "directory", "is_exec": true}
             }),
             serde_json::json!({
                 "event": "syscall", "syscall": "openat",
                 "args": [AT_FDCWD, 0, 0, 0, 0, 0], "result": 6,
                 "decoded_args": {"path": "/captured-only/data"},
-                "opened_file": {"file_type": "regular_file", "mode": 0o100644}
+                "path_metadata": {"type": "regular_file", "is_exec": false}
             }),
         ];
         for mode in [0o100755, 0o100644] {
@@ -1974,7 +2420,7 @@ mod tests {
                 "event": "syscall", "syscall": "statx",
                 "args": [AT_FDCWD, 0, 0, 0, 0, 0], "result": 0,
                 "decoded_args": {"path": "/captured-only/library"},
-                "path_metadata": {"file_type": "regular_file", "mode": mode}
+                "path_metadata": {"type": "regular_file", "is_exec": mode & 0o111 != 0}
             }));
         }
         for _ in 0..2 {
@@ -1993,9 +2439,9 @@ mod tests {
     }
 
     #[test]
-    fn resolves_paths_through_duplicated_filesystem_fds() {
+    fn resolves_recorded_bases_after_filesystem_fd_duplication() {
         let mut trace_analysis = TraceAnalysis::default();
-        track_filesystem_path(
+        track_test_filesystem_access(
             "openat",
             [AT_FDCWD, 0, 0, 0, 0, 0],
             FilePath {
@@ -2009,11 +2455,12 @@ mod tests {
         track_fd_lifecycle("dup", [5, 0, 0, 0, 0, 0], Some(8), &mut trace_analysis);
         track_fd_lifecycle("dup2", [8, 10, 0, 0, 0, 0], Some(10), &mut trace_analysis);
         track_fd_lifecycle("fcntl", [10, 0, 0, 0, 0, 0], Some(12), &mut trace_analysis);
-        track_filesystem_path(
+        track_test_filesystem_access(
             "openat",
             [12, 0, O_RDWR, 0, 0, 0],
             FilePath {
                 syscall_path_arg: "state/../state/data",
+                path_base: Some(&serde_json::json!("/var/lib/openvmm")),
                 ..Default::default()
             },
             Some(9),
@@ -2021,48 +2468,20 @@ mod tests {
             &mut trace_analysis,
         );
 
-        assert_eq!(
-            trace_analysis
-                .fd_to_path_map
-                .get(&8)
-                .and_then(TrackedFd::absolute_path),
-            Some(&PathBuf::from("/var/lib/openvmm"))
-        );
-        assert_eq!(
-            trace_analysis
-                .fd_to_path_map
-                .get(&10)
-                .and_then(TrackedFd::absolute_path),
-            Some(&PathBuf::from("/var/lib/openvmm"))
-        );
-        assert_eq!(
-            trace_analysis
-                .fd_to_path_map
-                .get(&12)
-                .and_then(TrackedFd::absolute_path),
-            Some(&PathBuf::from("/var/lib/openvmm"))
-        );
-        assert_eq!(
-            trace_analysis
-                .fd_to_path_map
-                .get(&9)
-                .and_then(TrackedFd::absolute_path),
-            Some(&PathBuf::from("/var/lib/openvmm/state/data"))
-        );
         assert!(
             trace_analysis
                 .observed_filesystem_paths
-                .contains("/var/lib/openvmm/state/data, RW, SUCCESS")
+                .contains("/var/lib/openvmm/state/../state/data, RW, SUCCESS")
         );
         assert!(
             trace_analysis
-                .absolute_grants
+                .policy_filesystem
                 .policy_read_write_paths
-                .contains(Path::new("/var/lib/openvmm/state/data"))
+                .contains(Path::new("/var/lib/openvmm/state/../state/data"))
         );
 
         track_fd_lifecycle("close", [12, 0, 0, 0, 0, 0], Some(0), &mut trace_analysis);
-        track_filesystem_path(
+        track_test_filesystem_access(
             "newfstatat",
             [12, 0, 0, 0, 0, 0],
             FilePath {
@@ -2074,7 +2493,6 @@ mod tests {
             &mut trace_analysis,
         );
 
-        assert!(!trace_analysis.fd_to_path_map.contains_key(&12));
         assert!(
             trace_analysis
                 .observed_filesystem_paths
@@ -2083,21 +2501,31 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_replacement_preserves_resource_kind_and_metadata() {
-        let filesystem = TrackedFd::Filesystem {
-            absolute_path: PathBuf::from("/capture/worker/config"),
-            cwd_relative_path: Some(PathBuf::from("config")),
-        };
-        let network = TrackedFd::Network {
-            scope: sandbox::Network::Loopback,
-        };
+    fn descriptor_replacement_preserves_or_removes_network_scopes() {
+        let network = sandbox::Network::Loopback;
         let mut analysis = TraceAnalysis::default();
-        analysis.fd_to_path_map.insert(3, network.clone());
-        analysis.fd_to_path_map.insert(7, filesystem.clone());
-        analysis.fd_to_path_map.insert(9, filesystem.clone());
+        analysis.network_fd_scopes.insert(3, network);
+        analysis
+            .network_fd_scopes
+            .insert(7, sandbox::Network::Unrestricted);
+        track_test_filesystem_access(
+            "openat",
+            [AT_FDCWD, 0, 0, 0, 0, 0],
+            FilePath {
+                syscall_path_arg: "/capture/worker/config",
+                ..Default::default()
+            },
+            Some(9),
+            None,
+            &mut analysis,
+        );
+        assert_eq!(
+            analysis.network_fd_scopes,
+            BTreeMap::from([(3, network), (7, sandbox::Network::Unrestricted)])
+        );
 
         track_fd_lifecycle("dup2", [3, 7, 0, 0, 0, 0], Some(7), &mut analysis);
-        assert_eq!(analysis.fd_to_path_map.get(&7), Some(&network));
+        assert_eq!(analysis.network_fd_scopes.get(&7), Some(&network));
         track_network_access(
             "sendto",
             [7, 0, 0, 0, 0, 0],
@@ -2108,25 +2536,63 @@ mod tests {
         );
         assert_eq!(analysis.policy_network, sandbox::Network::Loopback);
 
-        track_fd_lifecycle("dup3", [9, 7, 0, 0, 0, 0], Some(7), &mut analysis);
-        assert_eq!(analysis.fd_to_path_map.get(&7), Some(&filesystem));
         track_fd_lifecycle("dup2", [7, 7, 0, 0, 0, 0], Some(7), &mut analysis);
-        assert_eq!(analysis.fd_to_path_map.get(&7), Some(&filesystem));
+        assert_eq!(analysis.network_fd_scopes.get(&7), Some(&network));
 
         track_fd_lifecycle("dup2", [3, 7, 0, 0, 0, 0], Some(-9), &mut analysis);
-        map_fd_to_path(3, None, &mut analysis);
+        copy_network_fd_scope(3, None, &mut analysis);
         track_fd_lifecycle("close", [7, 0, 0, 0, 0, 0], Some(-9), &mut analysis);
-        assert_eq!(analysis.fd_to_path_map.get(&7), Some(&filesystem));
+        assert_eq!(analysis.network_fd_scopes.get(&7), Some(&network));
+        track_fd_lifecycle("dup3", [9, 7, 0, 0, 0, 0], Some(7), &mut analysis);
+        assert!(!analysis.network_fd_scopes.contains_key(&7));
+        track_fd_lifecycle("dup2", [3, 7, 0, 0, 0, 0], Some(7), &mut analysis);
         track_fd_lifecycle("close", [7, 0, 0, 0, 0, 0], Some(0), &mut analysis);
-        assert!(!analysis.fd_to_path_map.contains_key(&7));
+        assert!(!analysis.network_fd_scopes.contains_key(&7));
 
         track_fd_lifecycle("dup2", [99, 3, 0, 0, 0, 0], Some(3), &mut analysis);
-        assert!(!analysis.fd_to_path_map.contains_key(&3));
+        assert!(!analysis.network_fd_scopes.contains_key(&3));
+    }
+
+    #[test]
+    fn duplicated_sockets_retain_scope_after_source_close() {
+        for (syscall, args) in [
+            ("dup", [3, 0, 0, 0, 0, 0]),
+            ("dup2", [3, 7, 0, 0, 0, 0]),
+            ("dup3", [3, 7, 0, 0, 0, 0]),
+            ("fcntl", [3, 0, 7, 0, 0, 0]),
+            ("fcntl", [3, 1030, 7, 0, 0, 0]),
+        ] {
+            let mut analysis = TraceAnalysis::default();
+            analysis
+                .network_fd_scopes
+                .insert(3, sandbox::Network::Loopback);
+            track_fd_lifecycle(syscall, args, Some(7), &mut analysis);
+            track_fd_lifecycle("close", [3, 0, 0, 0, 0, 0], Some(0), &mut analysis);
+            track_network_access(
+                "sendto",
+                [7, 0, 0, 0, 0, 0],
+                Some(1),
+                None,
+                None,
+                &mut analysis,
+            );
+            assert_eq!(
+                analysis.policy_network,
+                sandbox::Network::Loopback,
+                "{syscall}"
+            );
+            assert_eq!(
+                analysis.network_fd_scopes,
+                BTreeMap::from([(7, sandbox::Network::Loopback)]),
+                "{syscall}"
+            );
+        }
     }
 
     #[test]
     fn resolves_recorded_bases_for_relative_paths() {
         let trace_analysis = analyze_events(&[
+            serde_json::json!({"event": "trace_started", "cwd": "/work"}),
             serde_json::json!({
                 "event": "syscall", "syscall": "openat",
                 "args": [AT_FDCWD, 0, 0, 0, 0, 0], "result": -2,
@@ -2145,14 +2611,6 @@ mod tests {
                 "args": [AT_FDCWD, 0, 0, 0, 0, 0], "result": 9,
                 "decoded_args": {"path": "settings", "path_base": "/work/next/config"}
             }),
-            serde_json::json!({
-                "event": "syscall", "syscall": "renameat2",
-                "args": [7, 0, 10, 0, 0, 0], "result": 0,
-                "decoded_args": {
-                    "path": "items/old", "path_base": "/source",
-                    "path2": "items/new", "path2_base": "/destination"
-                }
-            }),
         ]);
 
         assert_eq!(
@@ -2161,27 +2619,19 @@ mod tests {
                 "/work/glibc-hwcaps/x86-64-v2/libgcc_s.so.1, RO, ENOENT".to_string(),
                 "/opt/libs/plugin.so, RO, SUCCESS".to_string(),
                 "/work/next/config/settings, RO, SUCCESS".to_string(),
-                "/source/items/old, RW, SUCCESS".to_string(),
-                "/destination/items/new, RW, SUCCESS".to_string(),
             ])
         );
         assert_eq!(
-            trace_analysis.absolute_grants.policy_read_paths,
-            BTreeSet::from([PathBuf::from("/opt/libs/plugin.so"),])
-        );
-        assert_eq!(
-            trace_analysis.cwd_grants.policy_read_paths,
+            trace_analysis.policy_filesystem.policy_read_paths,
             BTreeSet::from([
+                PathBuf::from("/opt/libs/plugin.so"),
                 PathBuf::from("next/config/settings"),
                 PathBuf::from("glibc-hwcaps/x86-64-v2/libgcc_s.so.1"),
             ])
         );
         assert_eq!(
-            trace_analysis.absolute_grants.policy_read_write_paths,
-            BTreeSet::from([
-                PathBuf::from("/source/items/old"),
-                PathBuf::from("/destination/items/new"),
-            ])
+            trace_analysis.policy_filesystem.policy_read_write_paths,
+            BTreeSet::from([])
         );
     }
 
@@ -2192,7 +2642,7 @@ mod tests {
                 "event": "syscall", "syscall": "openat",
                 "args": [AT_FDCWD, 0, 0, 0, 0, 0], "result": -2,
                 "decoded_args": {"path": "/missing/libraries/libexample.so"},
-                "opened_file": null
+                "path_metadata": null
             }),
             serde_json::json!({
                 "event": "syscall", "syscall": "openat",
@@ -2210,13 +2660,6 @@ mod tests {
                 "decoded_args": {"path": "/missing/state/data"}
             }),
             serde_json::json!({
-                "event": "syscall", "syscall": "renameat2",
-                "args": [AT_FDCWD, 0, AT_FDCWD, 0, 0, 0], "result": -2,
-                "decoded_args": {
-                    "path": "/missing/source/old", "path2": "/missing/destination/new"
-                }
-            }),
-            serde_json::json!({
                 "event": "syscall", "syscall": "statx",
                 "args": [AT_FDCWD, 0, 0, 0, 0, 0],
                 "decoded_args": {"path": "/unknown/result/file"}
@@ -2230,35 +2673,30 @@ mod tests {
                 "/denied/state/data, RW, EACCES".to_string(),
                 "/existing/directory, RW, EEXIST".to_string(),
                 "/missing/state/data, RW, ENOENT".to_string(),
-                "/missing/source/old, RW, ENOENT".to_string(),
-                "/missing/destination/new, RW, ENOENT".to_string(),
                 "/unknown/result/file, RO, UNKNOWN".to_string(),
             ])
         );
         assert_eq!(
-            trace_analysis.absolute_grants.policy_read_paths,
+            trace_analysis.policy_filesystem.policy_read_paths,
             BTreeSet::from([
                 PathBuf::from("/missing/libraries/libexample.so"),
                 PathBuf::from("/unknown/result/file"),
             ])
         );
         assert_eq!(
-            trace_analysis.absolute_grants.policy_read_write_paths,
+            trace_analysis.policy_filesystem.policy_read_write_paths,
             BTreeSet::from([
                 PathBuf::from("/denied/state/data"),
                 PathBuf::from("/existing/directory"),
                 PathBuf::from("/missing/state/data"),
-                PathBuf::from("/missing/source/old"),
-                PathBuf::from("/missing/destination/new"),
             ])
         );
-        assert!(trace_analysis.fd_to_path_map.is_empty());
     }
 
     #[test]
-    fn requested_permissions_combine_without_tracking_failed_descriptors() {
+    fn requested_permissions_combine_across_failed_and_successful_opens() {
         let mut trace_analysis = TraceAnalysis::default();
-        track_filesystem_path(
+        track_test_filesystem_access(
             "openat",
             [AT_FDCWD, 0, O_RDWR | O_CREAT, 0, 0, 0],
             FilePath {
@@ -2269,7 +2707,7 @@ mod tests {
             None,
             &mut trace_analysis,
         );
-        track_filesystem_path(
+        track_test_filesystem_access(
             "openat",
             [AT_FDCWD, 0, 0, 0, 0, 0],
             FilePath {
@@ -2282,23 +2720,20 @@ mod tests {
         );
 
         normalize_filesystem_grants(&mut trace_analysis);
-        assert!(trace_analysis.absolute_grants.policy_read_paths.is_empty());
-        assert_eq!(
-            trace_analysis.absolute_grants.policy_read_write_paths,
-            BTreeSet::from([PathBuf::from("/var/lib/openvmm/state")])
-        );
-        assert!(!trace_analysis.fd_to_path_map.contains_key(&-13));
-        assert_eq!(
+        assert!(
             trace_analysis
-                .fd_to_path_map
-                .get(&0)
-                .and_then(TrackedFd::absolute_path),
-            Some(&PathBuf::from("/var/lib/openvmm/state"))
+                .policy_filesystem
+                .policy_read_paths
+                .is_empty()
+        );
+        assert_eq!(
+            trace_analysis.policy_filesystem.policy_read_write_paths,
+            BTreeSet::from([PathBuf::from("/var/lib/openvmm/state")])
         );
     }
 
     #[test]
-    fn recorded_bases_override_legacy_fd_tracking() {
+    fn relative_paths_require_recorded_bases_even_after_observed_opens() {
         let mut events = vec![
             serde_json::json!({
                 "event": "syscall", "syscall": "openat",
@@ -2315,6 +2750,7 @@ mod tests {
             Value::Null,
             serde_json::json!("relative"),
             serde_json::json!(42),
+            serde_json::json!("/stale/base (deleted)"),
         ] {
             events.push(serde_json::json!({
                 "event": "syscall", "syscall": "openat",
@@ -2322,6 +2758,11 @@ mod tests {
                 "decoded_args": {"path": "unresolved", "path_base": base}
             }));
         }
+        events.push(serde_json::json!({
+            "event": "syscall", "syscall": "openat",
+            "args": [8, 0, 0, 0, 0, 0], "result": -2,
+            "decoded_args": {"path": "missing-base"}
+        }));
         let trace_analysis = analyze_events(&events);
 
         assert_eq!(
@@ -2330,12 +2771,20 @@ mod tests {
                 "/stale/base, RO, SUCCESS".to_string(),
                 "/moved/base/file, RO, SUCCESS".to_string(),
                 "unresolved, RO, ENOENT".to_string(),
+                "missing-base, RO, ENOENT".to_string(),
+            ])
+        );
+        assert_eq!(
+            trace_analysis.policy_filesystem.policy_read_paths,
+            BTreeSet::from([
+                PathBuf::from("/stale/base"),
+                PathBuf::from("/moved/base/file"),
             ])
         );
     }
 
     #[test]
-    fn records_empty_path_accesses_without_pathname_grants() {
+    fn unresolved_empty_paths_remain_observations_only() {
         let trace_analysis = analyze_events(&[
             serde_json::json!({
                 "event": "syscall", "syscall": "newfstatat",
@@ -2368,18 +2817,22 @@ mod tests {
                 "<NO_PATH_BASE; statx; dirfd: 8>, RO, SUCCESS".to_string(),
             ])
         );
-        assert!(trace_analysis.absolute_grants.policy_read_paths.is_empty());
         assert!(
             trace_analysis
-                .absolute_grants
+                .policy_filesystem
+                .policy_read_paths
+                .is_empty()
+        );
+        assert!(
+            trace_analysis
+                .policy_filesystem
                 .policy_read_write_paths
                 .is_empty()
         );
-        assert!(trace_analysis.fd_to_path_map.is_empty());
     }
 
     #[test]
-    fn observes_recorded_descriptor_targets_without_pathname_grants() {
+    fn empty_paths_grant_valid_bases_and_preserve_non_path_observations() {
         let mut events = Vec::new();
         for path_base in [
             "/inherited/file",
@@ -2419,14 +2872,20 @@ mod tests {
                 "<NO_PATH_BASE; statx; dirfd: 8>, RO, SUCCESS".to_string(),
             ])
         );
-        assert!(trace_analysis.absolute_grants.policy_read_paths.is_empty());
+        assert_eq!(
+            trace_analysis.policy_filesystem.policy_read_paths,
+            BTreeSet::from([
+                PathBuf::from("/inherited/file"),
+                PathBuf::from("/work"),
+                PathBuf::from("/denied/file"),
+            ])
+        );
         assert!(
             trace_analysis
-                .absolute_grants
+                .policy_filesystem
                 .policy_read_write_paths
                 .is_empty()
         );
-        assert!(trace_analysis.fd_to_path_map.is_empty());
     }
 
     #[test]
@@ -2436,19 +2895,19 @@ mod tests {
                 "event": "syscall", "syscall": "openat",
                 "args": [7, 0, O_RDWR, 0, 0, 0], "result": 5,
                 "decoded_args": {"path": "vfio", "path_base": "/dev/vfio"},
-                "opened_file": {"file_type": "character_device", "path": "/dev/vfio/vfio"}
+                "path_metadata": {"type": "character_device", "path": "/dev/vfio/vfio"}
             }),
             serde_json::json!({
                 "event": "syscall", "syscall": "openat",
                 "args": [AT_FDCWD, 0, 0, 0, 0, 0], "result": 6,
                 "decoded_args": {"path": "/devices/alias"},
-                "opened_file": {"file_type": "character_device", "path": "/dev/zero"}
+                "path_metadata": {"type": "character_device", "path": "/dev/zero"}
             }),
             serde_json::json!({
                 "event": "syscall", "syscall": "openat",
                 "args": [AT_FDCWD, 0, O_RDWR, 0, 0, 0], "result": 7,
                 "decoded_args": {"path": "/captured-only/disks/vda"},
-                "opened_file": {"file_type": "block_device", "path": "/captured-only/disks/vda"}
+                "path_metadata": {"type": "block_device", "path": "/captured-only/disks/vda"}
             }),
         ];
         let temp = tempfile::tempdir().unwrap();
@@ -2471,7 +2930,7 @@ mod tests {
         let source =
             fs_err::read_to_string(temp.path().join("profiles").join("vm_worker.rs")).unwrap();
         assert!(!source.contains("profile.read("));
-        assert!(!source.contains("profile.read_exec("));
+        assert_eq!(source.matches("profile.read_exec(path)").count(), 1);
         assert!(!source.contains("profile.read_write("));
         for path in [
             "/captured-only/disks/vda",
@@ -2508,12 +2967,12 @@ mod tests {
                 "event": "syscall", "syscall": "openat",
                 "args": [AT_FDCWD, 0, flags, 0, 0, 0], "result": 5,
                 "decoded_args": {"path": path},
-                "opened_file": {"file_type": file_type, "path": path}
+                "path_metadata": {"type": file_type, "path": path}
             }));
         }
         let mut analysis = analyze_events(&events);
         normalize_filesystem_grants(&mut analysis);
-        assert_eq!(analysis.absolute_grants.policy_device_paths.len(), 2);
+        assert_eq!(analysis.policy_filesystem.policy_device_paths.len(), 2);
         let source = render_profile("vm", "vm_worker", &analysis, &[]);
         assert!(has_generated_grant(
             &source,
@@ -2525,7 +2984,7 @@ mod tests {
             "read_write",
             "/captured-only/devices/writable/state"
         ));
-        assert!(!source.contains(".read_exec("));
+        assert_eq!(source.matches("profile.read_exec(path)").count(), 1);
         assert!(has_generated_grant(
             &source,
             "device",
@@ -2547,7 +3006,7 @@ mod tests {
                 O_PATH,
                 5,
                 serde_json::json!({
-                    "file_type": "character_device", "path": "/devices/path-only"
+                    "type": "character_device", "path": "/devices/path-only"
                 }),
             ),
             (
@@ -2555,21 +3014,21 @@ mod tests {
                 O_RDWR,
                 -13,
                 serde_json::json!({
-                    "file_type": "character_device", "path": "/devices/failed"
+                    "type": "character_device", "path": "/devices/failed"
                 }),
             ),
             (
                 "missing-target",
                 0,
                 5,
-                serde_json::json!({"file_type": "character_device"}),
+                serde_json::json!({"type": "character_device"}),
             ),
             (
                 "relative-target",
                 0,
                 5,
                 serde_json::json!({
-                    "file_type": "character_device", "path": "relative/device"
+                    "type": "character_device", "path": "relative/device"
                 }),
             ),
             (
@@ -2577,18 +3036,18 @@ mod tests {
                 0,
                 5,
                 serde_json::json!({
-                    "file_type": "character_device", "path": "/devices/deleted (deleted)"
+                    "type": "character_device", "path": "/devices/deleted (deleted)"
                 }),
             ),
-            ("unknown", 0, 5, serde_json::json!({"file_type": "unknown"})),
+            ("unknown", 0, 5, serde_json::json!({"type": "unknown"})),
             ("null", 0, 5, Value::Null),
-            ("malformed", 0, 5, serde_json::json!({"file_type": 42})),
+            ("malformed", 0, 5, serde_json::json!({"type": 42})),
             (
                 "private",
                 0,
                 5,
                 serde_json::json!({
-                    "file_type": "character_device", "path": "/tmp/private-device"
+                    "type": "character_device", "path": "/tmp/private-device"
                 }),
             ),
         ] {
@@ -2596,21 +3055,29 @@ mod tests {
                 "event": "syscall", "syscall": "openat",
                 "args": [AT_FDCWD, 0, flags, 0, 0, 0], "result": retval,
                 "decoded_args": {"path": format!("/devices/{name}")},
-                "opened_file": opened_file
+                "path_metadata": opened_file
             }));
         }
         events.push(serde_json::json!({
             "event": "syscall", "syscall": "statx",
             "args": [5, 0, 4096, 0, 0, 0], "result": 0,
             "decoded_args": {"path": "", "path_base": "/devices/metadata-only"},
-            "opened_file": {"file_type": "character_device", "path": "/devices/metadata-only"}
+            "path_metadata": {"type": "character_device", "path": "/devices/metadata-only"}
         }));
         let analysis = analyze_events(&events);
-        assert_eq!(analysis.observed_filesystem_paths.len(), events.len());
+        assert_eq!(analysis.observed_filesystem_paths.len(), events.len() + 1);
+        for path in ["/devices/private", "/tmp/private-device"] {
+            assert!(
+                analysis
+                    .observed_filesystem_paths
+                    .contains(&format!("{path}, RO, SUCCESS"))
+            );
+        }
         assert_eq!(
-            analysis.absolute_grants.policy_device_paths,
+            analysis.policy_filesystem.policy_device_paths,
             BTreeSet::from([
                 PathBuf::from("/devices/path-only"),
+                PathBuf::from("/devices/metadata-only"),
                 PathBuf::from("/devices/missing-target"),
                 PathBuf::from("/devices/relative-target"),
                 PathBuf::from("/devices/deleted"),
@@ -2618,7 +3085,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            analysis.absolute_grants.policy_read_paths,
+            analysis.policy_filesystem.policy_read_paths,
             BTreeSet::from([
                 PathBuf::from("/devices/unknown"),
                 PathBuf::from("/devices/null"),
@@ -2626,7 +3093,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            analysis.absolute_grants.policy_read_write_paths,
+            analysis.policy_filesystem.policy_read_write_paths,
             BTreeSet::from([PathBuf::from("/devices/failed")])
         );
     }
@@ -2638,22 +3105,29 @@ mod tests {
                 "event": "syscall", "syscall": "openat",
                 "args": [AT_FDCWD, 0, 0, 0, 0, 0], "result": 5,
                 "decoded_args": null,
-                "opened_file": {"file_type": "character_device", "path": "/devices/unreadable"}
+                "path_metadata": {"type": "character_device", "path": "/devices/unreadable"}
             }),
             serde_json::json!({
                 "event": "syscall", "syscall": "openat",
                 "args": [AT_FDCWD, 0, O_RDWR, 0, 0, 0], "result": 6,
                 "decoded_args": {"path": "relative", "path_base": null},
-                "opened_file": {"file_type": "block_device", "path": "/devices/relative"}
+                "path_metadata": {"type": "block_device", "path": "/devices/relative"}
             }),
         ]);
         assert_eq!(
-            analysis.absolute_grants.policy_device_paths,
-            BTreeSet::from([PathBuf::from("/devices/unreadable"),])
+            analysis.policy_filesystem.policy_device_paths,
+            BTreeSet::from([
+                PathBuf::from("/devices/unreadable"),
+                PathBuf::from("/devices/relative"),
+            ])
         );
-        assert!(!analysis.cwd_relative_path_errors.is_empty());
-        assert!(analysis.absolute_grants.policy_read_paths.is_empty());
-        assert!(analysis.absolute_grants.policy_read_write_paths.is_empty());
+        assert!(analysis.policy_filesystem.policy_read_paths.is_empty());
+        assert!(
+            analysis
+                .policy_filesystem
+                .policy_read_write_paths
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2670,13 +3144,13 @@ mod tests {
                 "event": "syscall", "syscall": "openat",
                 "args": [AT_FDCWD, 0, O_RDWR, 0, 0, 0], "result": 5,
                 "decoded_args": {"path": path},
-                "opened_file": {"file_type": file_type, "path": path}
+                "path_metadata": {"type": file_type, "path": path}
             })
         });
         let analysis = analyze_events(&events);
-        assert!(analysis.absolute_grants.policy_device_paths.is_empty());
+        assert!(analysis.policy_filesystem.policy_device_paths.is_empty());
         assert_eq!(
-            analysis.absolute_grants.policy_read_write_paths,
+            analysis.policy_filesystem.policy_read_write_paths,
             BTreeSet::from([
                 PathBuf::from("/dev/captured-regular"),
                 PathBuf::from("/dev/captured-directory"),
@@ -2689,7 +3163,7 @@ mod tests {
 
     #[test]
     fn metadata_queries_grant_exact_device_io_paths() {
-        let mut events = Vec::new();
+        let mut events = vec![serde_json::json!({"event": "trace_started", "cwd": "/devices"})];
         for (syscall, path, kind) in [
             ("statx", "/dev/vfio/vfio", "character_device"),
             ("newfstatat", "/captured-only/disks/vda", "block_device"),
@@ -2699,7 +3173,7 @@ mod tests {
                 "args": [AT_FDCWD, 0, 0, 0, 0, 0], "result": 0,
                 "decoded_args": {"path": path},
                 "path_metadata": {
-                    "file_type": kind, "device_major": 1, "device_minor": 3
+                    "type": kind
                 }
             }));
         }
@@ -2707,27 +3181,25 @@ mod tests {
             "event": "syscall", "syscall": "statx",
             "args": [AT_FDCWD, 0, 0, 0, 0, 0], "result": 0,
             "decoded_args": {"path": "alias", "path_base": "/devices"},
-            "path_metadata": {"file_type": "character_device"}
+            "path_metadata": {"type": "character_device"}
         }));
         let mut analysis = analyze_events(&events);
         normalize_filesystem_grants(&mut analysis);
         assert_eq!(
-            analysis.absolute_grants.policy_device_paths,
+            analysis.policy_filesystem.policy_device_paths,
             BTreeSet::from([
                 PathBuf::from("/dev/vfio/vfio"),
                 PathBuf::from("/captured-only/disks/vda"),
+                PathBuf::from("alias"),
             ])
         );
-        assert_eq!(
-            analysis.cwd_grants.policy_read_paths,
-            BTreeSet::from([PathBuf::from(".")])
+        assert!(analysis.policy_filesystem.policy_read_paths.is_empty());
+        assert!(
+            analysis
+                .policy_filesystem
+                .policy_read_write_paths
+                .is_empty()
         );
-        assert_eq!(
-            analysis.cwd_grants.policy_device_paths,
-            BTreeSet::from([PathBuf::from("alias")])
-        );
-        assert!(analysis.absolute_grants.policy_read_paths.is_empty());
-        assert!(analysis.absolute_grants.policy_read_write_paths.is_empty());
         let source = render_profile("vm", "vm_worker", &analysis, &[]);
         assert!(has_generated_grant(&source, "device", "/dev/vfio/vfio"));
         assert!(has_generated_grant(
@@ -2749,18 +3221,18 @@ mod tests {
                     "event": "syscall", "syscall": "openat",
                     "args": [AT_FDCWD, 0, 0, 0, 0, 0], "result": 4,
                     "decoded_args": {"path": "/dev"},
-                    "opened_file": {"file_type": "directory", "path": "/dev"}
+                    "path_metadata": {"type": "directory", "path": "/dev"}
                 }),
                 serde_json::json!({
                     "event": "syscall", "syscall": "openat",
                     "args": [AT_FDCWD, 0, 0, 0, 0, 0], "result": -13,
-                    "decoded_args": {"path": "/dev/null"}, "opened_file": null
+                    "decoded_args": {"path": "/dev/null"}, "path_metadata": null
                 }),
                 serde_json::json!({
                     "event": "syscall", "syscall": "statx",
                     "args": [AT_FDCWD, 0, 0, 0, 0, 0], "result": 0,
                     "decoded_args": {"path": "/dev/null"},
-                    "path_metadata": {"file_type": "character_device"}
+                    "path_metadata": {"type": "character_device"}
                 }),
             ];
             if opened {
@@ -2768,19 +3240,19 @@ mod tests {
                     "event": "syscall", "syscall": "openat",
                     "args": [AT_FDCWD, 0, 0, 0, 0, 0], "result": 5,
                     "decoded_args": {"path": "/dev/null"},
-                    "opened_file": {"file_type": "character_device", "path": "/dev/null"}
+                    "path_metadata": {"type": "character_device", "path": "/dev/null"}
                 }));
                 events.push(serde_json::json!({
                     "event": "syscall", "syscall": "openat",
                     "args": [AT_FDCWD, 0, O_RDWR, 0, 0, 0], "result": -13,
-                    "decoded_args": {"path": "/dev/null"}, "opened_file": null
+                    "decoded_args": {"path": "/dev/null"}, "path_metadata": null
                 }));
             }
             let mut analysis = analyze_events(&events);
             normalize_filesystem_grants(&mut analysis);
             let source = render_profile("vm", "vm_worker", &analysis, &[]);
             assert!(has_generated_grant(&source, "read", "/dev"));
-            assert!(!source.contains(".read_exec("));
+            assert_eq!(source.matches("profile.read_exec(path)").count(), 1);
             assert!(has_generated_grant(&source, "device", "/dev/null"));
             assert!(!has_generated_grant(&source, "read", "/dev/null"));
             assert!(!has_generated_grant(&source, "read_write", "/dev/null"));
@@ -2793,24 +3265,21 @@ mod tests {
             (
                 "/dev/failed",
                 -2,
-                serde_json::json!({"file_type": "character_device"}),
+                serde_json::json!({"type": "character_device"}),
             ),
-            (
-                "/dev/unknown",
-                0,
-                serde_json::json!({"file_type": "unknown"}),
-            ),
+            ("/dev/unknown", 0, serde_json::json!({"type": "unknown"})),
+            ("/dev/other", 0, serde_json::json!({"type": "other"})),
             ("/dev/null-metadata", 0, Value::Null),
-            ("/dev/malformed", 0, serde_json::json!({"file_type": 42})),
+            ("/dev/malformed", 0, serde_json::json!({"type": 42})),
             (
                 "/proc/device",
                 0,
-                serde_json::json!({"file_type": "character_device"}),
+                serde_json::json!({"type": "character_device"}),
             ),
             (
                 "/tmp/device",
                 0,
-                serde_json::json!({"file_type": "block_device"}),
+                serde_json::json!({"type": "block_device"}),
             ),
         ]
         .map(|(path, retval, metadata)| {
@@ -2823,25 +3292,31 @@ mod tests {
         let analysis = analyze_events(&events);
         assert_eq!(analysis.observed_filesystem_paths.len(), events.len());
         assert_eq!(
-            analysis.absolute_grants.policy_device_paths,
+            analysis.policy_filesystem.policy_device_paths,
             BTreeSet::from([
                 PathBuf::from("/dev/failed"),
                 PathBuf::from("/dev/unknown"),
+                PathBuf::from("/dev/other"),
                 PathBuf::from("/dev/null-metadata"),
                 PathBuf::from("/dev/malformed"),
             ])
         );
-        assert!(analysis.absolute_grants.policy_read_paths.is_empty());
-        assert!(analysis.absolute_grants.policy_read_write_paths.is_empty());
+        assert!(analysis.policy_filesystem.policy_read_paths.is_empty());
+        assert!(
+            analysis
+                .policy_filesystem
+                .policy_read_write_paths
+                .is_empty()
+        );
         let source = render_profile("vm", "vm_worker", &analysis, &[]);
-        for path in &analysis.absolute_grants.policy_device_paths {
+        for path in &analysis.policy_filesystem.policy_device_paths {
             assert!(has_generated_grant(
                 &source,
                 "device",
                 path.to_str().unwrap()
             ));
         }
-        assert!(!source.contains("profile.read_exec(path)"));
+        assert_eq!(source.matches("profile.read_exec(path)").count(), 1);
     }
 
     #[test]
@@ -2866,20 +3341,16 @@ mod tests {
         ]);
         normalize_filesystem_grants(&mut analysis);
         assert_eq!(
-            analysis.cwd_grants.policy_device_paths,
-            BTreeSet::from([PathBuf::from("sev")])
+            analysis.policy_filesystem.policy_device_paths,
+            BTreeSet::from([PathBuf::from("sev"), PathBuf::from("vfio/vfio")])
         );
         assert_eq!(
-            analysis.absolute_grants.policy_device_paths,
-            BTreeSet::from([PathBuf::from("/dev/vfio/vfio")])
-        );
-        assert_eq!(
-            analysis.absolute_grants.policy_read_paths,
+            analysis.policy_filesystem.policy_read_exec_paths,
             BTreeSet::from([PathBuf::from("/devices/unknown")])
         );
         let source = render_profile("vm", "vm_worker", &analysis, &[]);
         assert!(has_generated_grant(&source, "device", "sev"));
-        assert!(has_generated_grant(&source, "device", "/dev/vfio/vfio"));
+        assert!(has_generated_grant(&source, "device", "vfio/vfio"));
         assert!(!has_generated_grant(&source, "read_exec", "sev"));
     }
 
@@ -2896,13 +3367,13 @@ mod tests {
                 "event": "syscall", "syscall": "statx",
                 "args": [AT_FDCWD, 0, 0, 0, 0, 0], "result": 0,
                 "decoded_args": {"path": "state", "path_base": "/capture/container-a"},
-                "path_metadata": {"file_type": "directory"}
+                "path_metadata": {"type": "directory"}
             }),
             serde_json::json!({
                 "event": "syscall", "syscall": "openat",
                 "args": [AT_FDCWD, 0, 0, 0, 0, 0], "result": 7,
                 "decoded_args": {"path": "lib", "path_base": "/capture/container-a"},
-                "opened_file": {"file_type": "directory", "path": "/capture/container-a/lib"}
+                "path_metadata": {"type": "directory", "path": "/capture/container-a/lib"}
             }),
             serde_json::json!({
                 "event": "syscall", "syscall": "openat",
@@ -2920,15 +3391,19 @@ mod tests {
                 "decoded_args": {"path": "links/../data", "path_base": "/capture/container-a"}
             }),
         ]);
-        assert!(analysis.cwd_relative_path_errors.is_empty());
         normalize_filesystem_grants(&mut analysis);
         let source = render_profile("vm", "vm_worker", &analysis, &[]);
         assert!(source.contains("-> Builder"));
         assert!(source.contains("let cwd = std::env::current_dir().unwrap_or_default();"));
         assert!(source.contains("cwd.to_str().unwrap_or_default()"));
-        for path in ["state", "state/data", "lib", "links/../data"] {
-            assert!(!source.contains(&rust_string(path)));
+        for (method, path) in [
+            ("read", "state"),
+            ("read_write", "state/data"),
+            ("read_exec", "links/../data"),
+        ] {
+            assert!(has_generated_grant(&source, method, path), "{source}");
         }
+        assert!(!has_generated_grant(&source, "read_exec", "lib"));
         assert!(has_generated_grant(
             &source,
             "read_exec",
@@ -2940,7 +3415,7 @@ mod tests {
                 .observed_filesystem_paths
                 .contains("/capture/container-a/lib/plugin.so, RO, ENOENT")
         );
-        assert!(!is_covered(
+        assert!(!is_path_covered_by_grants(
             Path::new("links/../data"),
             &BTreeSet::from([PathBuf::from("links")])
         ));
@@ -2961,7 +3436,7 @@ mod tests {
                     "event": "syscall", "syscall": "statx",
                     "args": [AT_FDCWD, 0, 0, 0, 0, 0], "result": 0,
                     "decoded_args": {"path": "/capture/first"},
-                    "path_metadata": {"file_type": "directory"}
+                    "path_metadata": {"type": "directory"}
                 }),
             ];
             fs_err::write(
@@ -2987,7 +3462,7 @@ mod tests {
             source.matches("cwd.to_str().unwrap_or_default()").count(),
             1
         );
-        assert!(!source.contains("\"libc.so.6\""));
+        assert!(!has_generated_grant(&source, "read_exec", "libc.so.6"));
         let log =
             fs_err::read_to_string(temp.path().join("profiles").join("vm_worker.log")).unwrap();
         for id in ["first", "second"] {
@@ -2997,7 +3472,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_cwd_lookups_outside_the_startup_anchor() {
+    fn cwd_lookups_outside_initial_directory_stay_absolute() {
         let analysis = analyze_events(&[
             serde_json::json!({"event": "trace_started", "cwd": "/capture/first"}),
             serde_json::json!({
@@ -3006,20 +3481,21 @@ mod tests {
                 "decoded_args": {"path": "libc.so.6", "path_base": "/unrelated"}
             }),
         ]);
-        assert!(!analysis.cwd_relative_path_errors.is_empty());
-        assert!(analysis.absolute_grants.is_empty());
-        assert!(analysis.cwd_grants.is_empty());
+        assert_eq!(
+            analysis.policy_filesystem.policy_read_paths,
+            BTreeSet::from([PathBuf::from("/unrelated/libc.so.6")])
+        );
     }
 
     #[test]
-    fn portable_fd_origins_follow_duplication_and_are_invalidated_on_replacement() {
-        let mut analysis = analyze_events(&[
+    fn portable_paths_use_recorded_bases_after_fd_duplication() {
+        let analysis = analyze_events(&[
             serde_json::json!({"event": "trace_started", "cwd": "/capture/worker"}),
             serde_json::json!({
                 "event": "syscall", "syscall": "openat",
                 "args": [AT_FDCWD, 0, 0, 0, 0, 0], "result": 5,
                 "decoded_args": {"path": "config", "path_base": "/capture/worker"},
-                "opened_file": {"file_type": "directory", "path": "/capture/worker/config"}
+                "path_metadata": {"type": "directory", "path": "/capture/worker/config"}
             }),
             serde_json::json!({
                 "event": "syscall", "syscall": "dup",
@@ -3033,14 +3509,10 @@ mod tests {
         ]);
         assert!(
             analysis
-                .cwd_grants
+                .policy_filesystem
                 .policy_read_write_paths
                 .contains(Path::new("config/state"))
         );
-        track_fd_lifecycle("dup2", [99, 8, 0, 0, 0, 0], Some(8), &mut analysis);
-        assert!(!analysis.fd_to_path_map.contains_key(&8));
-        track_fd_lifecycle("close", [5, 0, 0, 0, 0, 0], Some(0), &mut analysis);
-        assert!(!analysis.fd_to_path_map.contains_key(&5));
     }
 
     #[test]
@@ -3067,7 +3539,7 @@ mod tests {
                 let mut analysis = analyze_events(&events);
                 normalize_filesystem_grants(&mut analysis);
                 assert_eq!(
-                    analysis.absolute_grants.policy_read_write_paths,
+                    analysis.policy_filesystem.policy_read_write_paths,
                     BTreeSet::from([PathBuf::from(if parent_write {
                         "/data"
                     } else {
@@ -3075,7 +3547,7 @@ mod tests {
                     })])
                 );
                 assert_eq!(
-                    analysis.absolute_grants.policy_read_paths,
+                    analysis.policy_filesystem.policy_read_paths,
                     if parent_write {
                         BTreeSet::new()
                     } else {
