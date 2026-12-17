@@ -1782,7 +1782,7 @@ async fn vm_config_from_command_line(
                     bios_guid,
                 }
                 .into_resource(),
-                worker_host: mesh.make_sandboxed_host(SandboxRole::Tpm, None).await?,
+                worker_host: mesh.make_worker_host(SandboxRole::Tpm, None).await?,
             }
             .into_resource(),
         });
@@ -2904,7 +2904,7 @@ fn do_main(pidfile_guard: &mut Option<pidfile::Pidfile>) -> anyhow::Result<i32> 
                         listener,
                         transport,
                         exit_code: exit_code_send,
-                        single_process: opt.single_process,
+                        worker_mode: opt.worker_mode()?,
                         trace_dir: opt
                             .trace_dir
                             .as_ref()
@@ -2945,7 +2945,7 @@ fn new_hvsock_service_id(port: u32) -> Guid {
 async fn run_control(driver: &DefaultDriver, opt: Options) -> anyhow::Result<i32> {
     let mut mesh = Some(VmmMesh::new(
         &driver,
-        opt.single_process,
+        opt.worker_mode()?,
         opt.trace_dir.clone(),
     )?);
     let result = run_control_inner(driver, &mut mesh, opt).await;
@@ -3091,7 +3091,7 @@ async fn run_control_inner(
     let (notify_send, notify_recv) = mesh::channel();
     let vm_worker = {
         let vm_host = mesh
-            .make_sandboxed_host(SandboxRole::Vm, opt.log_file.clone())
+            .make_worker_host(SandboxRole::Vm, opt.log_file.clone())
             .await?;
 
         let (shared_memory, saved_state) = if let Some(snapshot_dir) = &opt.restore_snapshot {
@@ -3329,6 +3329,7 @@ impl InspectMut for DiagInspector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::meshworker::WorkerMode;
     use clap::Parser;
     use std::fs::File;
     use test_with_tracing::test;
@@ -3364,7 +3365,7 @@ mod tests {
                         args.extend(["--restore-snapshot", snapshot.to_str().unwrap()]);
                     }
                     let opt = Options::try_parse_from(&args).unwrap();
-                    let mesh = VmmMesh::new(&driver, true, None).unwrap();
+                    let mesh = VmmMesh::new(&driver, WorkerMode::SingleProcess, None).unwrap();
                     let (config, _) = vm_config_from_command_line(driver.clone(), &mesh, &opt)
                         .await
                         .unwrap();
@@ -3837,7 +3838,7 @@ mod tests {
             let igvm_path = temp_dir.path().join("guest.igvm");
             File::create(&igvm_path).unwrap();
             let igvm_options = format!("firmware={},personality=openhcl", igvm_path.display());
-            let mesh = VmmMesh::new(&driver, true, None).unwrap();
+            let mesh = VmmMesh::new(&driver, WorkerMode::SingleProcess, None).unwrap();
 
             for (extra, expected_alias, expected_policy) in [
                 (vec![], true, Some(LateMapVtl0MemoryPolicy::Halt)),
@@ -3973,7 +3974,7 @@ mod tests {
                 "--single-process",
             ])
             .unwrap();
-            let mesh = VmmMesh::new(&driver, true, None).unwrap();
+            let mesh = VmmMesh::new(&driver, WorkerMode::SingleProcess, None).unwrap();
 
             let (config, _resources) = vm_config_from_command_line(driver, &mesh, &opt)
                 .await
@@ -4010,7 +4011,7 @@ mod tests {
                 "--single-process",
             ])
             .unwrap();
-            let mesh = VmmMesh::new(&driver, true, None).unwrap();
+            let mesh = VmmMesh::new(&driver, WorkerMode::SingleProcess, None).unwrap();
 
             let (config, _resources) = vm_config_from_command_line(driver, &mesh, &opt)
                 .await
@@ -4049,7 +4050,7 @@ mod tests {
                 "--single-process",
             ])
             .unwrap();
-            let mesh = VmmMesh::new(&driver, true, None).unwrap();
+            let mesh = VmmMesh::new(&driver, WorkerMode::SingleProcess, None).unwrap();
 
             let error = vm_config_from_command_line(driver, &mesh, &opt)
                 .await
@@ -4083,7 +4084,7 @@ mod tests {
                 "--single-process",
             ])
             .unwrap();
-            let mesh = VmmMesh::new(&driver, true, None).unwrap();
+            let mesh = VmmMesh::new(&driver, WorkerMode::SingleProcess, None).unwrap();
 
             let error = vm_config_from_command_line(driver, &mesh, &opt)
                 .await
@@ -4104,7 +4105,7 @@ mod tests {
             let igvm_path = temp_dir.path().join("guest.igvm");
             File::create(&igvm_path).unwrap();
             let igvm_options = format!("firmware={},personality=openhcl", igvm_path.display());
-            let mesh = VmmMesh::new(&driver, true, None).unwrap();
+            let mesh = VmmMesh::new(&driver, WorkerMode::SingleProcess, None).unwrap();
             let opt = Options::try_parse_from([
                 "openvmm",
                 "--igvm",
